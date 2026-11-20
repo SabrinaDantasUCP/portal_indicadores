@@ -17,9 +17,11 @@ from utils.excel_export import generar_excel_estilizado
 from utils.ui import render_kpi_card
 from modules.encuestas_ev1 import render_ev1_opinion_estudiante
 from modules.encuestas_ev2 import render_ev2_autoevaluacion_docente
+from modules.encuestas_ev3 import render_ev3_evaluacion_pares
 from services.data.encuestas import (
     TIPO_ALUMNOS_DOCENTE,
     TIPO_AUTOEVALUACION_DOCENTE,
+    TIPO_EVALUACION_PARES,
     get_encuesta_nombre,
     listar_carreras_encuesta,
     listar_periodos_encuestas,
@@ -31,6 +33,10 @@ from services.data.encuestas import (
     load_encuestas_detalle,
     load_encuestas_general,
     load_encuestas_metadata,
+    load_evaluacion_pares_criterios,
+    load_evaluacion_pares_detalle,
+    load_evaluacion_pares_dimensiones,
+    load_evaluacion_pares_general,
     load_resultado_criterios,
     load_resultado_dimensiones,
     load_resultado_docentes,
@@ -208,6 +214,10 @@ def render():
         render_autoeval_docente(sede, periodo, carrera, tipo)
         return
 
+    if tipo == TIPO_EVALUACION_PARES:
+        render_evaluacion_pares(sede, periodo, carrera, tipo)
+        return
+
     fila_general = load_encuestas_general(sede, periodo, carrera, tipo)
     df_detalle = load_encuestas_detalle(sede, periodo, carrera, tipo)
     df_alumnos = load_encuestas_alumnos(sede, periodo, carrera, tipo)
@@ -280,6 +290,32 @@ def render_autoeval_docente(sede, periodo, carrera, tipo):
         tipo=tipo,
         fila_general=fila_general,
         df_detalle_docente=df_detalle_docente,
+    )
+
+
+def render_evaluacion_pares(sede, periodo, carrera, tipo):
+    """Delega la visualización integral al módulo especializado EV3 (Coevaluación entre Docentes Pares)."""
+    fila_general = load_evaluacion_pares_general(sede, periodo, carrera, tipo)
+    df_detalle_pares = load_evaluacion_pares_detalle(sede, periodo, carrera, tipo)
+    df_criterios_pares = load_evaluacion_pares_criterios(sede, periodo, carrera, tipo)
+    df_dimensiones_pares = load_evaluacion_pares_dimensiones(sede, periodo, carrera, tipo)
+
+    if fila_general is None and df_detalle_pares.empty:
+        st.warning(f"No hay datos disponibles para la Encuesta {periodo} — {tipo}.")
+        return
+
+    import importlib
+    import modules.encuestas_ev3 as _mod_ev3
+    importlib.reload(_mod_ev3)
+    _mod_ev3.render_ev3_evaluacion_pares(
+        sede=sede,
+        periodo=periodo,
+        carrera=carrera,
+        tipo=tipo,
+        fila_general=fila_general,
+        df_detalle_pares=df_detalle_pares,
+        df_criterios_pares=df_criterios_pares,
+        df_dimensiones_pares=df_dimensiones_pares,
     )
 
 

@@ -16,6 +16,11 @@ INDICADOR_ALUMNO = "avance_por_alumno"
 INDICADOR_GENERAL_DOCENTE = "avance_general_docente"
 INDICADOR_DOCENTE_DETALLE = "avance_por_docente"
 
+INDICADOR_GENERAL_PARES = "avance_general_pares"
+INDICADOR_DETALLE_PARES = "avance_por_par_docente"
+INDICADOR_CRITERIO_PARES = "resultado_pares_por_criterio"
+INDICADOR_DIMENSION_PARES = "resultado_pares_por_dimension"
+
 # Indicadores de RESULTADOS (puntajes 1..5) — sólo la EV1 (opinión del
 # estudiante) los trae; ver "INDICADORES - RESULTADOS" en
 # services/etl/encuestas_etl.py. Consolidación método A (promedio de
@@ -95,6 +100,8 @@ def _construir_registro_cached():
             if tipo_label == TIPO_ALUMNOS_DOCENTE
             else f"EV2 - {tipo_label} {cfg['periodo']}"
             if tipo_label == TIPO_AUTOEVALUACION_DOCENTE
+            else f"EV3 - {tipo_label} {cfg['periodo']}"
+            if tipo_label == TIPO_EVALUACION_PARES
             else f"{tipo_label} {cfg['periodo']}"
         )
         (
@@ -162,6 +169,69 @@ COLUMNAS_DOCENTE_DETALLE = [
     "respondio",
     "criterios_respondidos",
     "estado_ev2",
+]
+
+COLUMNAS_PARES_DETALLE = [
+    "planificacion_id",
+    "materia",
+    "seccion",
+    "grupo",
+    "grupo_evaluador",
+    "grupo_evaluado",
+    "evaluador_id",
+    "evaluador",
+    "evaluado_id",
+    "evaluado",
+    "docente_id",
+    "docente",
+    "n_docentes_seccion",
+    "pares_esperados_seccion",
+    "respondio",
+    "criterios_respondidos",
+    "estado_ev3",
+    "puntaje_promedio",
+    "promedio_dim_1",
+    "promedio_dim_2",
+    "promedio_dim_3",
+    "promedio_dim_4",
+]
+
+COLUMNAS_PARES_CRITERIO = [
+    "materia",
+    "seccion",
+    "grupo",
+    "evaluador_id",
+    "evaluador",
+    "evaluado_id",
+    "evaluado",
+    "docente_id",
+    "docente",
+    "id_dimension",
+    "dimension_nombre",
+    "orden_dimension",
+    "id_criterio",
+    "criterio_nombre",
+    "orden",
+    "puntaje",
+    "nivel_respuesta",
+]
+
+COLUMNAS_PARES_DIMENSION = [
+    "id_dimension",
+    "dimension_nombre",
+    "orden",
+    "promedio",
+    "pct_favorable",
+    "pct_basico",
+    "pct_insuficiente",
+    "dist_1",
+    "dist_2",
+    "dist_3",
+    "dist_4",
+    "n_criterios",
+    "n_respuestas",
+    "descriptor",
+    "delta_vs_general",
 ]
 
 # Orden de columnas para las tablas de RESULTADOS. Los loaders intersectan
@@ -513,6 +583,88 @@ def load_autoeval_docente_detalle(sede, periodo, carrera, tipo):
         return pd.DataFrame(columns=COLUMNAS_DOCENTE_DETALLE)
     cols = [c for c in COLUMNAS_DOCENTE_DETALLE if c in df_det.columns]
     return df_det[cols].reset_index(drop=True)
+
+
+def _cargar_parquet_directo_ev3(sede, periodo, carrera, tipo) -> pd.DataFrame:
+    """Lee directamente el archivo parquet de EV3 (Coevaluación de Pares) en assets/data/encuestas/
+    si el cargador general devolvió un conjunto vacío o desactualizado."""
+    try:
+        info = _get_encuesta_info(sede, periodo, carrera, tipo)
+        ds_name = info.get("dataset")
+        if ds_name:
+            ruta = _dataset_parquet_path(ds_name)
+            if os.path.exists(ruta):
+                return pd.read_parquet(ruta)
+    except Exception:
+        pass
+    ruta_def = _dataset_parquet_path("encuestas_evaluacion_pares_20261")
+    if os.path.exists(ruta_def):
+        try:
+            return pd.read_parquet(ruta_def)
+        except Exception:
+            pass
+    return pd.DataFrame()
+
+
+def load_evaluacion_pares_general(sede, periodo, carrera, tipo):
+    """Fila única con los totales generales de avance de Coevaluación entre Docentes Pares (EV3)."""
+    df = load_encuestas_raw(sede, periodo, carrera, tipo)
+    df_det_test = df[df["indicador"] == INDICADOR_DETALLE_PARES] if not df.empty and "indicador" in df.columns else pd.DataFrame()
+    if df.empty or (not df_det_test.empty and "respondio" in df_det_test.columns and not df_det_test["respondio"].any()):
+        df_dir = _cargar_parquet_directo_ev3(sede, periodo, carrera, tipo)
+        if not df_dir.empty:
+            df = df_dir
+    if df.empty:
+        return None
+    df_gen = df[df["indicador"] == INDICADOR_GENERAL_PARES]
+    return df_gen.iloc[0] if not df_gen.empty else None
+
+
+def load_evaluacion_pares_detalle(sede, periodo, carrera, tipo):
+    """Detalle de Coevaluación entre Docentes Pares (EV3): 1 fila por par docente
+    (evaluador -> evaluado en materia + sección), con estado_ev3, criterios_respondidos,
+    puntaje_promedio y promedios por dimensión."""
+    df = load_encuestas_raw(sede, periodo, carrera, tipo)
+    df_det = df[df["indicador"] == INDICADOR_DETALLE_PARES] if not df.empty and "indicador" in df.columns else pd.DataFrame()
+    if df_det.empty or ("respondio" in df_det.columns and not df_det["respondio"].any()):
+        df_dir = _cargar_parquet_directo_ev3(sede, periodo, carrera, tipo)
+        if not df_dir.empty and "indicador" in df_dir.columns:
+            df_det = df_dir[df_dir["indicador"] == INDICADOR_DETALLE_PARES]
+    if df_det.empty:
+        return pd.DataFrame(columns=COLUMNAS_PARES_DETALLE)
+    cols = [c for c in COLUMNAS_PARES_DETALLE if c in df_det.columns]
+    return df_det[cols].reset_index(drop=True)
+
+
+def load_evaluacion_pares_criterios(sede, periodo, carrera, tipo):
+    """Resultados de Coevaluación entre Docentes Pares (EV3) desglosados por par evaluado y criterio (1..4)."""
+    df = load_encuestas_raw(sede, periodo, carrera, tipo)
+    df_crit = df[df["indicador"] == INDICADOR_CRITERIO_PARES] if not df.empty and "indicador" in df.columns else pd.DataFrame()
+    if df_crit.empty:
+        df_dir = _cargar_parquet_directo_ev3(sede, periodo, carrera, tipo)
+        if not df_dir.empty and "indicador" in df_dir.columns:
+            df_crit = df_dir[df_dir["indicador"] == INDICADOR_CRITERIO_PARES]
+    if df_crit.empty:
+        return pd.DataFrame(columns=COLUMNAS_PARES_CRITERIO)
+    cols = [c for c in COLUMNAS_PARES_CRITERIO if c in df_crit.columns]
+    return df_crit[cols].reset_index(drop=True)
+
+
+def load_evaluacion_pares_dimensiones(sede, periodo, carrera, tipo):
+    """Resultados consolidados de Coevaluación entre Docentes Pares (EV3) por las 4 dimensiones pedagógicas."""
+    df = load_encuestas_raw(sede, periodo, carrera, tipo)
+    df_dim = df[df["indicador"] == INDICADOR_DIMENSION_PARES] if not df.empty and "indicador" in df.columns else pd.DataFrame()
+    if df_dim.empty:
+        df_dir = _cargar_parquet_directo_ev3(sede, periodo, carrera, tipo)
+        if not df_dir.empty and "indicador" in df_dir.columns:
+            df_dim = df_dir[df_dir["indicador"] == INDICADOR_DIMENSION_PARES]
+    if df_dim.empty:
+        return pd.DataFrame(columns=COLUMNAS_PARES_DIMENSION)
+    cols = [c for c in COLUMNAS_PARES_DIMENSION if c in df_dim.columns]
+    out = df_dim[cols].reset_index(drop=True)
+    if "orden" in out.columns:
+        out = out.sort_values("orden").reset_index(drop=True)
+    return out
 
 
 # --------------------------------------------------------------------------

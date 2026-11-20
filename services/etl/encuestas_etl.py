@@ -407,6 +407,66 @@ WHERE rau.IdEncuesta = :id_encuesta
 """
 
 
+# Consulta de respuestas de Coevaluación entre Docentes Pares (EV3 / IdEncuesta = 4)
+# En esta encuesta UsaRespuestasGenerales = False, por lo que ru.IdRespuesta viene NULL
+# y la opción marcada se almacena en ru.IdEncuestaPreguntaRespuesta -> Academico.EncuestaPreguntaRespuesta -> Parametrizacion.TipoRespuestaEncuesta (escala 1..4).
+# Asimismo, identifica al docente evaluador vía ru.IdUsuario -> Academico.Docente (d_eval.Id_Externo = docente_id en Biometría)
+# y al par docente evaluado vía ru.IdDocenteExterno -> Academico.Docente (d_par.Id_Externo = docente_id en Biometría),
+# además de resolver Materia y Sección vía Parametrizacion.Seccion -> PlanEstudioDetalle -> Curso.
+QUERY_RESPUESTAS_PARES = """
+SELECT
+    ru.Id,
+    ru.IdEncuesta,
+    ru.IdPregunta,
+    ep.Pregunta AS PreguntaTexto,
+    ep.IdDimensionEvaluacionDocente,
+    dim.Nombre AS DimensionNombre,
+    ru.IdRespuesta,
+    ru.IdEncuestaPreguntaRespuesta,
+    COALESCE(tre_epr.Id, tre_er.Id) AS IdTipoRespuesta,
+    COALESCE(tre_epr.Nombre, tre_er.Nombre) AS RespuestaTexto,
+    COALESCE(tre_epr.Puntaje, tre_er.Puntaje) AS Puntaje,
+    ru.IdUsuario,
+    d_eval.Id AS EvaluadorDocenteId_ERP,
+    TRY_CAST(d_eval.Id_Externo AS INT) AS EvaluadorIdExterno,
+    LTRIM(RTRIM(CONCAT(ISNULL(d_eval.Nombre, ''), ' ', ISNULL(d_eval.Apellido, '')))) AS EvaluadorNombre_ERP,
+    ru.IdDocenteExterno AS EvaluadoDocenteId_ERP,
+    TRY_CAST(d_par.Id_Externo AS INT) AS EvaluadoIdExterno,
+    COALESCE(NULLIF(LTRIM(RTRIM(ru.DocenteNombre)), ''), LTRIM(RTRIM(CONCAT(ISNULL(d_par.Nombre, ''), ' ', ISNULL(d_par.Apellido, ''))))) AS EvaluadoNombre_ERP,
+    ru.IdAsignaturaExterno,
+    ru.IdSeccionExterno,
+    COALESCE(NULLIF(LTRIM(RTRIM(ru.AsignaturaNombre)), ''), cur.Nombre) AS AsignaturaNombre_ERP,
+    COALESCE(NULLIF(LTRIM(RTRIM(ru.SeccionNombre)), ''), s.Nombre) AS SeccionNombre_ERP,
+    ru.IdGrupoExterno,
+    ru.GrupoNombre,
+    ru.PlanificacionId,
+    ru.CreatedAt
+FROM [Academico].[RespuestaUsuario] ru WITH (NOLOCK)
+LEFT JOIN [Academico].[EncuestaPregunta] ep WITH (NOLOCK)
+    ON ep.Id = ru.IdPregunta AND ep.DeletedAt IS NULL
+LEFT JOIN [Parametrizacion].[DimensionEvaluacionDocente] dim WITH (NOLOCK)
+    ON dim.Id = ep.IdDimensionEvaluacionDocente AND dim.DeletedAt IS NULL
+LEFT JOIN [Academico].[EncuestaPreguntaRespuesta] epr WITH (NOLOCK)
+    ON epr.Id = ru.IdEncuestaPreguntaRespuesta AND epr.DeletedAt IS NULL
+LEFT JOIN [Parametrizacion].[TipoRespuestaEncuesta] tre_epr WITH (NOLOCK)
+    ON tre_epr.Id = epr.IdTipoRespuestaEncuesta AND tre_epr.DeletedAt IS NULL
+LEFT JOIN [Parametrizacion].[TipoRespuestaEncuesta] tre_er WITH (NOLOCK)
+    ON tre_er.Id = ru.IdRespuesta AND tre_er.DeletedAt IS NULL
+LEFT JOIN [Academico].[Docente] d_eval WITH (NOLOCK)
+    ON d_eval.IdUsuario = ru.IdUsuario AND d_eval.DeletedAt IS NULL
+LEFT JOIN [Academico].[Docente] d_par WITH (NOLOCK)
+    ON d_par.Id = ru.IdDocenteExterno AND d_par.DeletedAt IS NULL
+LEFT JOIN [Parametrizacion].[Seccion] s WITH (NOLOCK)
+    ON s.Id = ru.IdSeccionExterno
+LEFT JOIN [Parametrizacion].[PlanEstudioDetalle] ped WITH (NOLOCK)
+    ON ped.Id = s.IdPlanEstudioDetalle
+LEFT JOIN [Parametrizacion].[Curso] cur WITH (NOLOCK)
+    ON cur.Id = ped.IdCurso
+WHERE ru.IdEncuesta = :id_encuesta
+  AND ru.DeletedAt IS NULL
+"""
+
+
 # --------------------------------------------------------------------------
 # EXTRACAO
 # --------------------------------------------------------------------------
@@ -493,6 +553,20 @@ def fetch_respuestas_abiertas(id_encuesta: int) -> pd.DataFrame:
             text(QUERY_RESPUESTAS_ABIERTAS), conn, params={"id_encuesta": id_encuesta}
         )
     log.info("Respuestas abiertas: %s linhas", len(df))
+    return df
+
+
+def fetch_respuestas_pares(id_encuesta: int) -> pd.DataFrame:
+    """Obtiene las respuestas de Coevaluación entre Docentes Pares (EV3 / IdEncuesta=4)
+    con enriquecimiento directo de evaluador, par evaluado, materia, sección,
+    dimensión, criterio y puntaje (escala 1..4)."""
+    log.info("Buscando respuestas de coevaluación de pares (EV3) para IdEncuesta=%s", id_encuesta)
+    engine = get_mssql_engine()
+    with engine.connect() as conn:
+        df = pd.read_sql(
+            text(QUERY_RESPUESTAS_PARES), conn, params={"id_encuesta": id_encuesta}
+        )
+    log.info("Respuestas coevaluación de pares: %s linhas", len(df))
     return df
 
 
@@ -1221,6 +1295,646 @@ def indicador_avance_general_docente(df_plan: pd.DataFrame, df_resp: pd.DataFram
     )
 
 
+# --------------------------------------------------------------------------
+# INDICADORES - COEVALUACIÓN ENTRE DOCENTES PARES (EV3 / encuesta tipo 5)
+# --------------------------------------------------------------------------
+# En la Coevaluación entre Docentes Pares (EV3):
+#   1. El universo esperado nace de la planificación académica (df_plan):
+#      para cada (planificacion_id, materia, seccion) que posee n >= 2 docentes
+#      distintos (docente_id), cada docente debe evaluar a los demás (n - 1)
+#      colegas que comparten esa misma materia y sección (evaluador_id != evaluado_id),
+#      generando n * (n - 1) evaluaciones entre pares esperadas por sección.
+#   2. Además, para cada (docente_id, planificacion_id) se conserva la lista de
+#      grupos que dicta el docente en esa sección (ej. "Teórica", "G1", "Teórica / G1").
+#   3. Las respuestas reales en Academico.RespuestaUsuario (QUERY_RESPUESTAS_PARES)
+#      identifican:
+#        - Evaluador: EvaluadorIdExterno (Id_Externo en Academico.Docente == docente_id en Biometría)
+#          o EvaluadorNombre_ERP normalizado.
+#        - Par Evaluado: EvaluadoIdExterno (Id_Externo en Academico.Docente == docente_id en Biometría)
+#          o EvaluadoNombre_ERP normalizado.
+#        - Materia y Sección: AsignaturaNombre_ERP y SeccionNombre_ERP normalizados.
+#        - Escala de rúbrica 1..4 (Nivel 4 = Destacado, Nivel 3 = Competente,
+#          Nivel 2 = Básico, Nivel 1 = Insuficiente) sobre 13 criterios organizados
+#          en 4 dimensiones pedagógicas.
+
+INDICADOR_GENERAL_PARES = "avance_general_pares"
+INDICADOR_DETALLE_PARES = "avance_por_par_docente"
+INDICADOR_CRITERIO_PARES = "resultado_pares_por_criterio"
+INDICADOR_DIMENSION_PARES = "resultado_pares_por_dimension"
+
+
+def _descriptor_puntaje_ev3(promedio) -> str:
+    """Descriptor cualitativo en escala 1.00 a 4.00 para EV3 (Coevaluación de Pares)."""
+    if promedio is None or pd.isna(promedio):
+        return "Sin datos"
+    val = float(promedio)
+    if val >= 3.60:
+        return "Destacado"
+    if val >= 3.00:
+        return "Competente"
+    if val >= 2.50:
+        return "En desarrollo"
+    return "Prioritario"
+
+
+def _construir_universo_pares_plan(df_plan: pd.DataFrame) -> pd.DataFrame:
+    """Construye el universo esperado de pares (evaluador -> evaluado) por
+    (planificacion_id, materia, seccion) donde existen n >= 2 docentes distintos."""
+    columnas_base = [
+        "planificacion_id",
+        "materia",
+        "seccion",
+        "grupo_evaluador",
+        "grupo_evaluado",
+        "grupo",
+        "evaluador_id",
+        "evaluador",
+        "evaluado_id",
+        "evaluado",
+        "n_docentes_seccion",
+        "pares_esperados_seccion",
+    ]
+    if df_plan is None or df_plan.empty:
+        return pd.DataFrame(columns=columnas_base)
+
+    plan = df_plan.copy()
+    plan["docente_id"] = pd.to_numeric(plan["docente_id"], errors="coerce")
+    plan["planificacion_id"] = pd.to_numeric(plan["planificacion_id"], errors="coerce")
+    plan = plan.dropna(subset=["docente_id", "planificacion_id", "asignatura", "seccion"]).copy()
+    plan["docente_id"] = plan["docente_id"].astype("int64")
+    plan["planificacion_id"] = plan["planificacion_id"].astype("int64")
+    plan["materia"] = plan["asignatura"].astype(str).str.strip()
+    plan["seccion"] = plan["seccion"].astype(str).str.strip()
+    plan["docente"] = plan["docente"].astype(str).str.strip()
+    plan["grupo"] = plan.get("grupo", pd.Series(dtype=str)).fillna("Teórica").astype(str).str.strip()
+
+    # Agrupar por (planificacion_id, materia, seccion, docente_id) para consolidar grupos del docente en esa sección
+    doc_sec = (
+        plan.groupby(["planificacion_id", "materia", "seccion", "docente_id"], as_index=False)
+        .agg(
+            docente=("docente", "first"),
+            grupos_lista=("grupo", lambda s: " / ".join(sorted(set(str(x).strip() for x in s if str(x).strip())))),
+        )
+    )
+
+    # Contar docentes únicos por (planificacion_id, materia, seccion)
+    conteo_sec = (
+        doc_sec.groupby(["planificacion_id", "materia", "seccion"], as_index=False)["docente_id"]
+        .nunique()
+        .rename(columns={"docente_id": "n_docentes_seccion"})
+    )
+    sec_pares = conteo_sec[conteo_sec["n_docentes_seccion"] >= 2].copy()
+    if sec_pares.empty:
+        return pd.DataFrame(columns=columnas_base)
+
+    sec_pares["pares_esperados_seccion"] = sec_pares["n_docentes_seccion"] * (sec_pares["n_docentes_seccion"] - 1)
+    doc_sec_val = doc_sec.merge(sec_pares, on=["planificacion_id", "materia", "seccion"], how="inner")
+
+    # Producto cartesiano por sección: evaluador x evaluado con evaluador_id != evaluado_id
+    evaluadores = doc_sec_val.rename(
+        columns={
+            "docente_id": "evaluador_id",
+            "docente": "evaluador",
+            "grupos_lista": "grupo_evaluador",
+        }
+    )
+    evaluados = doc_sec_val[
+        ["planificacion_id", "materia", "seccion", "docente_id", "docente", "grupos_lista"]
+    ].rename(
+        columns={
+            "docente_id": "evaluado_id",
+            "docente": "evaluado",
+            "grupos_lista": "grupo_evaluado",
+        }
+    )
+
+    pares = evaluadores.merge(evaluados, on=["planificacion_id", "materia", "seccion"], how="inner")
+    pares = pares[pares["evaluador_id"] != pares["evaluado_id"]].copy()
+    pares["grupo"] = pares["grupo_evaluado"].where(
+        pares["grupo_evaluado"].astype(str).str.strip() != "", pares["grupo_evaluador"]
+    )
+
+    return (
+        pares[columnas_base]
+        .sort_values(["materia", "seccion", "evaluador", "evaluado"])
+        .reset_index(drop=True)
+    )
+
+
+def _normalizar_respuestas_pares(df_plan: pd.DataFrame, df_resp: pd.DataFrame) -> pd.DataFrame:
+    """Normaliza las respuestas de QUERY_RESPUESTAS_PARES y alinea nombres e IDs
+    de evaluador, par evaluado, materia y sección con el catálogo canónico de Biometría."""
+    if df_resp is None or df_resp.empty:
+        return pd.DataFrame()
+
+    r = df_resp.copy()
+    r["IdPregunta"] = pd.to_numeric(r.get("IdPregunta"), errors="coerce")
+    r["IdDimensionEvaluacionDocente"] = pd.to_numeric(r.get("IdDimensionEvaluacionDocente"), errors="coerce")
+    r["Puntaje"] = pd.to_numeric(r.get("Puntaje"), errors="coerce")
+    r["EvaluadorIdExterno"] = pd.to_numeric(r.get("EvaluadorIdExterno"), errors="coerce")
+    r["EvaluadoIdExterno"] = pd.to_numeric(r.get("EvaluadoIdExterno"), errors="coerce")
+
+    # Mapas canónicos desde Biometría (df_plan)
+    mapa_id_a_nombre = {}
+    mapa_norm_a_id = {}
+    mapa_norm_a_nombre = {}
+    nombres_plan_norm = pd.Series(dtype=str)
+    if df_plan is not None and not df_plan.empty:
+        p_doc = df_plan[["docente_id", "docente"]].dropna().drop_duplicates("docente_id").copy()
+        p_doc["docente_id"] = pd.to_numeric(p_doc["docente_id"], errors="coerce")
+        p_doc = p_doc.dropna(subset=["docente_id"])
+        p_doc["docente_id"] = p_doc["docente_id"].astype("int64")
+        p_doc["docente_n"] = _normalizar_texto(p_doc["docente"])
+        mapa_id_a_nombre = p_doc.set_index("docente_id")["docente"].to_dict()
+        mapa_norm_a_id = p_doc.drop_duplicates("docente_n").set_index("docente_n")["docente_id"].to_dict()
+        mapa_norm_a_nombre = p_doc.drop_duplicates("docente_n").set_index("docente_n")["docente"].to_dict()
+        nombres_plan_norm = p_doc["docente_n"]
+
+    r["evaluador_erp_n"] = _normalizar_texto(r.get("EvaluadorNombre_ERP", pd.Series(dtype=str)).fillna(""))
+    r["evaluado_erp_n"] = _normalizar_texto(r.get("EvaluadoNombre_ERP", pd.Series(dtype=str)).fillna(""))
+
+    if not nombres_plan_norm.empty:
+        mapa_trunc_eval = _resolver_docente_truncado(r["evaluador_erp_n"], nombres_plan_norm)
+        mapa_trunc_par = _resolver_docente_truncado(r["evaluado_erp_n"], nombres_plan_norm)
+        r["evaluador_erp_n"] = r["evaluador_erp_n"].replace(mapa_trunc_eval)
+        r["evaluado_erp_n"] = r["evaluado_erp_n"].replace(mapa_trunc_par)
+
+    # Resolver evaluador_id y evaluador canónico
+    eval_ids = []
+    eval_noms = []
+    for id_ext, nom_n, nom_raw in zip(
+        r["EvaluadorIdExterno"],
+        r["evaluador_erp_n"],
+        r.get("EvaluadorNombre_ERP", pd.Series(dtype=str)).fillna("(sin nombre)"),
+    ):
+        if pd.notna(id_ext) and int(id_ext) in mapa_id_a_nombre:
+            eid = int(id_ext)
+            eval_ids.append(eid)
+            eval_noms.append(mapa_id_a_nombre[eid])
+        elif nom_n in mapa_norm_a_id:
+            eid = int(mapa_norm_a_id[nom_n])
+            eval_ids.append(eid)
+            eval_noms.append(mapa_norm_a_nombre[nom_n])
+        elif pd.notna(id_ext):
+            eval_ids.append(int(id_ext))
+            eval_noms.append(str(nom_raw).strip() or f"Docente {int(id_ext)}")
+        else:
+            eval_ids.append(-1)
+            eval_noms.append(str(nom_raw).strip() or "(sin nombre)")
+
+    r["evaluador_id"] = eval_ids
+    r["evaluador"] = eval_noms
+
+    # Resolver evaluado_id y evaluado canónico
+    par_ids = []
+    par_noms = []
+    for id_ext, nom_n, nom_raw in zip(
+        r["EvaluadoIdExterno"],
+        r["evaluado_erp_n"],
+        r.get("EvaluadoNombre_ERP", pd.Series(dtype=str)).fillna("(sin nombre)"),
+    ):
+        if pd.notna(id_ext) and int(id_ext) in mapa_id_a_nombre:
+            pid = int(id_ext)
+            par_ids.append(pid)
+            par_noms.append(mapa_id_a_nombre[pid])
+        elif nom_n in mapa_norm_a_id:
+            pid = int(mapa_norm_a_id[nom_n])
+            par_ids.append(pid)
+            par_noms.append(mapa_norm_a_nombre[nom_n])
+        elif pd.notna(id_ext):
+            par_ids.append(int(id_ext))
+            par_noms.append(str(nom_raw).strip() or f"Docente {int(id_ext)}")
+        else:
+            par_ids.append(-1)
+            par_noms.append(str(nom_raw).strip() or "(sin nombre)")
+
+    r["evaluado_id"] = par_ids
+    r["evaluado"] = par_noms
+
+    # Normalizar materia y sección contra Biometría
+    mapa_asig_norm = {}
+    if df_plan is not None and not df_plan.empty and "asignatura" in df_plan.columns:
+        p_asig = df_plan[["asignatura"]].dropna().drop_duplicates().copy()
+        p_asig["asig_n"] = _normalizar_texto(p_asig["asignatura"])
+        mapa_asig_norm = p_asig.drop_duplicates("asig_n").set_index("asig_n")["asignatura"].to_dict()
+
+    r["materia_raw"] = r.get("AsignaturaNombre_ERP", pd.Series(dtype=str)).fillna("—").astype(str).str.strip()
+    r["materia_n"] = _normalizar_texto(r["materia_raw"])
+    r["materia"] = [mapa_asig_norm.get(mn, mr) for mn, mr in zip(r["materia_n"], r["materia_raw"])]
+    r["materia_n"] = _normalizar_texto(r["materia"])
+
+    r["seccion"] = r.get("SeccionNombre_ERP", pd.Series(dtype=str)).fillna("—").astype(str).str.strip()
+    r["seccion_n"] = _normalizar_texto(r["seccion"])
+
+    r["orden_criterio"] = r.get("PreguntaTexto", pd.Series(dtype=str)).map(_parse_orden)
+    r["orden_dimension"] = r.get("DimensionNombre", pd.Series(dtype=str)).map(_parse_orden)
+    return r
+
+
+def indicador_avance_por_par_docente(df_plan: pd.DataFrame, df_resp: pd.DataFrame) -> pd.DataFrame:
+    """Grano de par docente individual (evaluador -> evaluado en materia + sección):
+    1 fila por par docente esperado o registrado, con estado_ev3 ('Completada',
+    'En proceso', 'Pendiente'), criterios_respondidos (sobre 13), puntaje_promedio (1..4)
+    y promedios por dimensión (promedio_dim_1..4)."""
+    universo = _construir_universo_pares_plan(df_plan)
+    universo["materia_n"] = _normalizar_texto(universo["materia"]) if not universo.empty else pd.Series(dtype=str)
+    universo["seccion_n"] = _normalizar_texto(universo["seccion"]) if not universo.empty else pd.Series(dtype=str)
+
+    r = _normalizar_respuestas_pares(df_plan, df_resp)
+
+    if not r.empty:
+        # Mapear orden_dimension a 1..4
+        dims_unicas = (
+            r[["IdDimensionEvaluacionDocente", "DimensionNombre", "orden_dimension"]]
+            .dropna(subset=["IdDimensionEvaluacionDocente"])
+            .drop_duplicates("IdDimensionEvaluacionDocente")
+            .sort_values(["orden_dimension", "IdDimensionEvaluacionDocente"])
+        )
+        mapa_dim_idx = {
+            int(row["IdDimensionEvaluacionDocente"]): idx + 1
+            for idx, (_, row) in enumerate(dims_unicas.iterrows())
+        }
+        r["dim_num"] = r["IdDimensionEvaluacionDocente"].map(
+            lambda x: mapa_dim_idx.get(int(x), 0) if pd.notna(x) else 0
+        )
+
+        gcols_resp = ["evaluador_id", "evaluador", "evaluado_id", "evaluado", "materia_n", "seccion_n"]
+        resumen_pares = (
+            r.groupby(gcols_resp, as_index=False)
+            .agg(
+                materia_erp=("materia", "first"),
+                seccion_erp=("seccion", "first"),
+                criterios_respondidos=("IdPregunta", "nunique"),
+                puntaje_promedio=("Puntaje", "mean"),
+            )
+        )
+        resumen_pares["criterios_respondidos"] = (
+            resumen_pares["criterios_respondidos"].clip(lower=1, upper=13).astype(int)
+        )
+        resumen_pares["puntaje_promedio"] = resumen_pares["puntaje_promedio"].round(2)
+
+        # Promedio por dimensión 1..4 para cada par
+        r_dim = (
+            r[r["dim_num"].isin([1, 2, 3, 4])]
+            .groupby(["evaluador_id", "evaluado_id", "materia_n", "seccion_n", "dim_num"], as_index=False)["Puntaje"]
+            .mean()
+        )
+        if not r_dim.empty:
+            piv_dim = r_dim.pivot_table(
+                index=["evaluador_id", "evaluado_id", "materia_n", "seccion_n"],
+                columns="dim_num",
+                values="Puntaje",
+            ).round(2)
+            piv_dim.columns = [f"promedio_dim_{int(c)}" for c in piv_dim.columns]
+            piv_dim = piv_dim.reset_index()
+            resumen_pares = resumen_pares.merge(
+                piv_dim, on=["evaluador_id", "evaluado_id", "materia_n", "seccion_n"], how="left"
+            )
+        for d_idx in (1, 2, 3, 4):
+            col_d = f"promedio_dim_{d_idx}"
+            if col_d not in resumen_pares.columns:
+                resumen_pares[col_d] = pd.NA
+    else:
+        resumen_pares = pd.DataFrame(
+            columns=[
+                "evaluador_id", "evaluador", "evaluado_id", "evaluado",
+                "materia_n", "seccion_n", "materia_erp", "seccion_erp",
+                "criterios_respondidos", "puntaje_promedio",
+                "promedio_dim_1", "promedio_dim_2", "promedio_dim_3", "promedio_dim_4",
+            ]
+        )
+
+    # Cruzar universo esperado con pares respondidos
+    merge_keys = ["evaluador_id", "evaluado_id", "materia_n", "seccion_n"]
+    if not universo.empty:
+        merged = universo.merge(
+            resumen_pares[
+                merge_keys + [
+                    "criterios_respondidos", "puntaje_promedio",
+                    "promedio_dim_1", "promedio_dim_2", "promedio_dim_3", "promedio_dim_4",
+                ]
+            ],
+            on=merge_keys,
+            how="left",
+        )
+        # Verificar si existen respuestas en ERP de pares que no estaban en el cruce exacto de universo
+        if not resumen_pares.empty:
+            claves_univ = set(zip(universo["evaluador_id"], universo["evaluado_id"], universo["materia_n"], universo["seccion_n"]))
+            faltantes_erp = resumen_pares[
+                [
+                    (ev_id, pr_id, mn, sn) not in claves_univ
+                    for ev_id, pr_id, mn, sn in zip(
+                        resumen_pares["evaluador_id"],
+                        resumen_pares["evaluado_id"],
+                        resumen_pares["materia_n"],
+                        resumen_pares["seccion_n"],
+                    )
+                ]
+            ].copy()
+            if not faltantes_erp.empty:
+                extras = pd.DataFrame(
+                    {
+                        "planificacion_id": -1,
+                        "materia": faltantes_erp["materia_erp"].values,
+                        "seccion": faltantes_erp["seccion_erp"].values,
+                        "grupo_evaluador": "Teórica",
+                        "grupo_evaluado": "Teórica",
+                        "grupo": "Teórica",
+                        "evaluador_id": faltantes_erp["evaluador_id"].values,
+                        "evaluador": faltantes_erp["evaluador"].values,
+                        "evaluado_id": faltantes_erp["evaluado_id"].values,
+                        "evaluado": faltantes_erp["evaluado"].values,
+                        "n_docentes_seccion": 2,
+                        "pares_esperados_seccion": 2,
+                        "materia_n": faltantes_erp["materia_n"].values,
+                        "seccion_n": faltantes_erp["seccion_n"].values,
+                        "criterios_respondidos": faltantes_erp["criterios_respondidos"].values,
+                        "puntaje_promedio": faltantes_erp["puntaje_promedio"].values,
+                        "promedio_dim_1": faltantes_erp["promedio_dim_1"].values,
+                        "promedio_dim_2": faltantes_erp["promedio_dim_2"].values,
+                        "promedio_dim_3": faltantes_erp["promedio_dim_3"].values,
+                        "promedio_dim_4": faltantes_erp["promedio_dim_4"].values,
+                    }
+                )
+                merged = pd.concat([merged, extras], ignore_index=True)
+    else:
+        merged = resumen_pares.rename(columns={"materia_erp": "materia", "seccion_erp": "seccion"}).copy()
+        merged["planificacion_id"] = -1
+        merged["grupo_evaluador"] = "Teórica"
+        merged["grupo_evaluado"] = "Teórica"
+        merged["grupo"] = "Teórica"
+        merged["n_docentes_seccion"] = 2
+        merged["pares_esperados_seccion"] = 2
+
+    merged["criterios_respondidos"] = merged["criterios_respondidos"].fillna(0).astype(int)
+    merged["respondio"] = merged["criterios_respondidos"] > 0
+    merged["estado_ev3"] = [
+        "Completada" if c >= 13 else ("En proceso" if c > 0 else "Pendiente")
+        for c in merged["criterios_respondidos"]
+    ]
+
+    # Columnas alias para compatibilidad transversal con filtros de docente/materia/sección/grupo
+    merged["docente"] = merged["evaluado"]
+    merged["docente_id"] = merged["evaluado_id"]
+
+    columnas_salida = [
+        "planificacion_id",
+        "materia",
+        "seccion",
+        "grupo",
+        "grupo_evaluador",
+        "grupo_evaluado",
+        "evaluador_id",
+        "evaluador",
+        "evaluado_id",
+        "evaluado",
+        "docente_id",
+        "docente",
+        "n_docentes_seccion",
+        "pares_esperados_seccion",
+        "respondio",
+        "criterios_respondidos",
+        "estado_ev3",
+        "puntaje_promedio",
+        "promedio_dim_1",
+        "promedio_dim_2",
+        "promedio_dim_3",
+        "promedio_dim_4",
+    ]
+    for c in columnas_salida:
+        if c not in merged.columns:
+            merged[c] = pd.NA
+
+    return (
+        merged[columnas_salida]
+        .sort_values(["materia", "seccion", "evaluador", "evaluado"])
+        .reset_index(drop=True)
+    )
+
+
+def indicador_avance_general_pares(df_pares: pd.DataFrame, df_plan: pd.DataFrame = None) -> pd.DataFrame:
+    """Resumen ejecutivo único (1 fila) de Coevaluación entre Docentes Pares (EV3)."""
+    total_docentes_plan = (
+        int(pd.to_numeric(df_plan["docente_id"], errors="coerce").dropna().nunique())
+        if df_plan is not None and not df_plan.empty and "docente_id" in df_plan.columns
+        else 0
+    )
+    if df_pares is None or df_pares.empty:
+        return pd.DataFrame(
+            [
+                {
+                    "pares_esperados": 0,
+                    "pares_completados": 0,
+                    "pares_en_proceso": 0,
+                    "pares_pendientes": 0,
+                    "porcentaje_avance_pares": 0.0,
+                    "docentes_total_plan": total_docentes_plan,
+                    "docentes_en_secciones_pares": 0,
+                    "docentes_evaluadores_activos": 0,
+                    "docentes_evaluadores_completos": 0,
+                    "porcentaje_avance_evaluadores": 0.0,
+                    "docentes_evaluados_con_respuesta": 0,
+                    "porcentaje_cobertura_evaluados": 0.0,
+                    "secciones_con_pares": 0,
+                    "materias_con_pares": 0,
+                    "promedio_general_ev3": None,
+                }
+            ]
+        )
+
+    pares_esperados = len(df_pares)
+    pares_completados = int((df_pares["estado_ev3"] == "Completada").sum())
+    pares_en_proceso = int((df_pares["estado_ev3"] == "En proceso").sum())
+    pares_pendientes = max(pares_esperados - pares_completados - pares_en_proceso, 0)
+    pct_pares = round(pares_completados / pares_esperados * 100, 2) if pares_esperados else 0.0
+
+    docentes_pares_ids = set(df_pares["evaluador_id"].dropna().unique()) | set(df_pares["evaluado_id"].dropna().unique())
+    docentes_en_secciones_pares = len(docentes_pares_ids)
+
+    resp_mask = df_pares["respondio"] == True
+    docentes_evaluadores_activos = int(df_pares.loc[resp_mask, "evaluador_id"].nunique())
+    eval_todos = df_pares.groupby("evaluador_id")["estado_ev3"].apply(lambda s: (s == "Completada").all())
+    docentes_evaluadores_completos = int(eval_todos.sum()) if not eval_todos.empty else 0
+    pct_evaluadores = (
+        round(docentes_evaluadores_activos / docentes_en_secciones_pares * 100, 2)
+        if docentes_en_secciones_pares
+        else 0.0
+    )
+
+    docentes_evaluados_con_respuesta = int(df_pares.loc[resp_mask, "evaluado_id"].nunique())
+    pct_evaluados = (
+        round(docentes_evaluados_con_respuesta / docentes_en_secciones_pares * 100, 2)
+        if docentes_en_secciones_pares
+        else 0.0
+    )
+
+    secciones_con_pares = int(df_pares[["materia", "seccion"]].drop_duplicates().shape[0])
+    materias_con_pares = int(df_pares["materia"].nunique())
+
+    prom_vals = pd.to_numeric(df_pares.loc[resp_mask, "puntaje_promedio"], errors="coerce").dropna()
+    promedio_general_ev3 = round(float(prom_vals.mean()), 2) if not prom_vals.empty else None
+
+    return pd.DataFrame(
+        [
+            {
+                "pares_esperados": pares_esperados,
+                "pares_completados": pares_completados,
+                "pares_en_proceso": pares_en_proceso,
+                "pares_pendientes": pares_pendientes,
+                "porcentaje_avance_pares": pct_pares,
+                "docentes_total_plan": total_docentes_plan or docentes_en_secciones_pares,
+                "docentes_en_secciones_pares": docentes_en_secciones_pares,
+                "docentes_evaluadores_activos": docentes_evaluadores_activos,
+                "docentes_evaluadores_completos": docentes_evaluadores_completos,
+                "porcentaje_avance_evaluadores": pct_evaluadores,
+                "docentes_evaluados_con_respuesta": docentes_evaluados_con_respuesta,
+                "porcentaje_cobertura_evaluados": pct_evaluados,
+                "secciones_con_pares": secciones_con_pares,
+                "materias_con_pares": materias_con_pares,
+                "promedio_general_ev3": promedio_general_ev3,
+            }
+        ]
+    )
+
+
+def indicador_resultado_pares_por_criterio(df_plan: pd.DataFrame, df_resp: pd.DataFrame) -> pd.DataFrame:
+    """Resultados de EV3 desglosados por par evaluado y criterio (13 criterios en escala 1..4).
+    Permite filtrar dinámicamente en el dashboard por Docente, Materia, Sección y Grupo,
+    conservando la distribución de niveles 1..4 (Insuficiente, Básico, Competente, Destacado)."""
+    columnas = [
+        "materia",
+        "seccion",
+        "grupo",
+        "evaluador_id",
+        "evaluador",
+        "evaluado_id",
+        "evaluado",
+        "docente_id",
+        "docente",
+        "id_dimension",
+        "dimension_nombre",
+        "orden_dimension",
+        "id_criterio",
+        "criterio_nombre",
+        "orden",
+        "puntaje",
+        "nivel_respuesta",
+    ]
+    r = _normalizar_respuestas_pares(df_plan, df_resp)
+    if r.empty:
+        return pd.DataFrame(columns=columnas)
+
+    r = r[r["Puntaje"].notna()].copy()
+    if r.empty:
+        return pd.DataFrame(columns=columnas)
+
+    r["puntaje"] = r["Puntaje"].round().astype(int).clip(lower=1, upper=4)
+
+    # Enriquecer con grupo desde universo de planificación cuando esté disponible
+    universo = _construir_universo_pares_plan(df_plan)
+    if not universo.empty:
+        universo["materia_n"] = _normalizar_texto(universo["materia"])
+        universo["seccion_n"] = _normalizar_texto(universo["seccion"])
+        mapa_grp = (
+            universo[["evaluador_id", "evaluado_id", "materia_n", "seccion_n", "grupo"]]
+            .drop_duplicates(["evaluador_id", "evaluado_id", "materia_n", "seccion_n"])
+        )
+        r = r.merge(mapa_grp, on=["evaluador_id", "evaluado_id", "materia_n", "seccion_n"], how="left")
+        r["grupo"] = r["grupo"].fillna("Teórica")
+    else:
+        r["grupo"] = "Teórica"
+
+    r["id_dimension"] = r["IdDimensionEvaluacionDocente"].fillna(-1).astype(int)
+    r["dimension_nombre"] = r.get("DimensionNombre", pd.Series(dtype=str)).fillna("Dimensión").astype(str).str.strip()
+    r["id_criterio"] = r["IdPregunta"].fillna(-1).astype(int)
+    r["criterio_nombre"] = r.get("PreguntaTexto", pd.Series(dtype=str)).fillna("Criterio").astype(str).str.strip()
+    r["orden"] = r["orden_criterio"].fillna(9999).astype(int)
+    r["nivel_respuesta"] = r["puntaje"].map(
+        {4: "Destacado (4)", 3: "Competente (3)", 2: "Básico (2)", 1: "Insuficiente (1)"}
+    )
+    r["docente_id"] = r["evaluado_id"]
+    r["docente"] = r["evaluado"]
+
+    return (
+        r[columnas]
+        .sort_values(["orden_dimension", "orden", "materia", "seccion", "evaluado"])
+        .reset_index(drop=True)
+    )
+
+
+def indicador_resultado_pares_por_dimension(df_crit_pares: pd.DataFrame) -> pd.DataFrame:
+    """Resumen consolidado de EV3 por las 4 dimensiones pedagógicas (escala 1..4)."""
+    columnas = [
+        "id_dimension",
+        "dimension_nombre",
+        "orden",
+        "promedio",
+        "pct_favorable",
+        "pct_basico",
+        "pct_insuficiente",
+        "dist_1",
+        "dist_2",
+        "dist_3",
+        "dist_4",
+        "n_criterios",
+        "n_respuestas",
+        "descriptor",
+        "delta_vs_general",
+    ]
+    if df_crit_pares is None or df_crit_pares.empty:
+        return pd.DataFrame(columns=columnas)
+
+    d = df_crit_pares.copy()
+    d["puntaje"] = pd.to_numeric(d["puntaje"], errors="coerce")
+    d = d.dropna(subset=["puntaje"]).copy()
+    if d.empty:
+        return pd.DataFrame(columns=columnas)
+
+    d["puntaje_int"] = d["puntaje"].round().astype(int)
+    # Método A: promedio de promedios de sus criterios
+    crit_agg = (
+        d.groupby(["id_dimension", "dimension_nombre", "orden_dimension", "id_criterio"], as_index=False)
+        .agg(promedio_crit=("puntaje", "mean"))
+    )
+    dim_prom = (
+        crit_agg.groupby(["id_dimension", "dimension_nombre", "orden_dimension"], as_index=False)
+        .agg(
+            promedio=("promedio_crit", "mean"),
+            n_criterios=("id_criterio", "nunique"),
+        )
+    )
+
+    # Distribución plana 1..4 por dimensión
+    dist_rows = []
+    for (id_dim, dim_nom, ord_dim), grp in d.groupby(["id_dimension", "dimension_nombre", "orden_dimension"]):
+        n_tot = len(grp)
+        d1 = int((grp["puntaje_int"] == 1).sum())
+        d2 = int((grp["puntaje_int"] == 2).sum())
+        d3 = int((grp["puntaje_int"] == 3).sum())
+        d4 = int((grp["puntaje_int"] == 4).sum())
+        dist_rows.append(
+            {
+                "id_dimension": id_dim,
+                "dist_1": d1,
+                "dist_2": d2,
+                "dist_3": d3,
+                "dist_4": d4,
+                "n_respuestas": n_tot,
+                "pct_favorable": round((d3 + d4) / n_tot * 100, 2) if n_tot else 0.0,
+                "pct_basico": round(d2 / n_tot * 100, 2) if n_tot else 0.0,
+                "pct_insuficiente": round(d1 / n_tot * 100, 2) if n_tot else 0.0,
+            }
+        )
+    df_dist = pd.DataFrame(dist_rows)
+    out = dim_prom.merge(df_dist, on="id_dimension", how="left").rename(columns={"orden_dimension": "orden"})
+    out["promedio"] = out["promedio"].round(2)
+    out["descriptor"] = out["promedio"].map(_descriptor_puntaje_ev3)
+    prom_gen = round(float(out["promedio"].mean()), 2) if not out.empty else None
+    out["delta_vs_general"] = (out["promedio"] - prom_gen).round(2) if prom_gen is not None else pd.NA
+
+    return out[columnas].sort_values("orden").reset_index(drop=True)
+
+
 
 # --------------------------------------------------------------------------
 # INDICADORES - RESULTADOS (EV1: opinião do estudante, puntajes 1..5)
@@ -1737,6 +2451,30 @@ def exportar_respuestas_docente(id_encuesta: int, output_dir: str = None) -> str
     return path
 
 
+def exportar_respuestas_pares(id_encuesta: int, output_dir: str = None) -> str:
+    """PASSO 2 para a encuesta de COEVALUACIÓN ENTRE DOCENTES PARES (EV3 / IdEncuesta=4),
+    ejecutado conectado a la VPN del SQL Server / ERP.
+    Descarga las respuestas enriquecidas vía QUERY_RESPUESTAS_PARES y los metadatos
+    de Academico.Encuesta."""
+    output_dir = output_dir or CONFIG["OUTPUT_DIR"]
+    os.makedirs(output_dir, exist_ok=True)
+
+    df_resp = fetch_respuestas_pares(id_encuesta)
+    path = os.path.join(output_dir, f"respuestas_pares_raw_{id_encuesta}.csv")
+    df_resp.to_csv(path, index=False, encoding="utf-8-sig")
+    log.info("Respuestas (coevaluación de pares) exportadas: %s (%s linhas)", path, len(df_resp))
+
+    df_encuesta = fetch_encuesta_metadata(id_encuesta)
+    path_encuesta = os.path.join(output_dir, f"encuesta_pares_raw_{id_encuesta}.csv")
+    df_encuesta.to_csv(path_encuesta, index=False, encoding="utf-8-sig")
+    log.info(
+        "Metadados da encuesta (coevaluación de pares) exportados: %s (%s linhas)",
+        path_encuesta, len(df_encuesta),
+    )
+
+    return path
+
+
 
 def generar_indicadores(
     id_encuesta: int,
@@ -2006,6 +2744,98 @@ def generar_indicadores_docente_autoeval(
     df_combinado.to_csv(path_combinado, index=False, encoding="utf-8-sig")
     log.info(
         "Exportado (docente autoevaluación, único CSV): %s (%s linhas)",
+        path_combinado, len(df_combinado),
+    )
+
+    return exports
+
+
+def generar_indicadores_evaluacion_pares(
+    id_encuesta: int,
+    anho: int,
+    semestre: int,
+    carrera: str = None,
+    output_dir: str = None,
+    offline_plan_csv: str = None,
+    offline_resp_csv: str = None,
+    offline_encuesta_csv: str = None,
+) -> dict:
+    """Genera los indicadores de Coevaluación entre Docentes Pares (EV3 / IdEncuesta=4):
+      - avance_general_pares (resumen ejecutivo de pares n*(n-1), docentes y secciones)
+      - avance_por_par_docente (detalle por par evaluador -> evaluado en materia + sección)
+      - resultado_pares_por_criterio (puntajes 1..4 por criterio y par evaluado)
+      - resultado_pares_por_dimension (consolidado por las 4 dimensiones pedagógicas)
+    """
+    output_dir = output_dir or CONFIG["OUTPUT_DIR"]
+    os.makedirs(output_dir, exist_ok=True)
+    carrera = carrera if carrera is not None else CONFIG["CARRERA"]
+
+    # -------------------- Extracción --------------------
+    if offline_plan_csv:
+        log.info("Usando CSV offline de planificación: %s", offline_plan_csv)
+        df_plan = pd.read_csv(offline_plan_csv)
+    else:
+        df_plan = fetch_planificacion(anho, semestre)
+
+    if offline_resp_csv:
+        log.info("Usando CSV offline de respuestas (pares): %s", offline_resp_csv)
+        df_resp = pd.read_csv(offline_resp_csv)
+    else:
+        df_resp = fetch_respuestas_pares(id_encuesta)
+
+    if offline_encuesta_csv:
+        log.info("Usando CSV offline de metadados da encuesta (pares): %s", offline_encuesta_csv)
+        df_encuesta = pd.read_csv(offline_encuesta_csv)
+    else:
+        df_encuesta = fetch_encuesta_metadata(id_encuesta)
+
+    if df_plan.empty:
+        log.warning("La planificación llegó vacía. Revisar anho/semestre o la conexión al bio.")
+    if df_resp.empty:
+        log.warning("Las respuestas (coevaluación de pares) llegaron vacías. Revisar IdEncuesta=%s.", id_encuesta)
+
+    # -------------------- Cálculo de indicadores --------------------
+    avance_por_par = indicador_avance_por_par_docente(df_plan, df_resp)
+    avance_general_pares = indicador_avance_general_pares(avance_por_par, df_plan=df_plan)
+    resultado_criterio_pares = indicador_resultado_pares_por_criterio(df_plan, df_resp)
+    resultado_dimension_pares = indicador_resultado_pares_por_dimension(resultado_criterio_pares)
+
+    periodo = _inferir_periodo(df_plan, anho, semestre)
+    meta_encuesta = _extraer_metadatos_encuesta(df_encuesta)
+
+    exports = {
+        INDICADOR_GENERAL_PARES: avance_general_pares,
+        INDICADOR_DETALLE_PARES: avance_por_par,
+    }
+    if not resultado_criterio_pares.empty:
+        exports[INDICADOR_CRITERIO_PARES] = resultado_criterio_pares
+    if not resultado_dimension_pares.empty:
+        exports[INDICADOR_DIMENSION_PARES] = resultado_dimension_pares
+
+    # -------------------- Estampa metadatos + combina en 1 único CSV --------------------
+    combinados = []
+    for nombre, df in exports.items():
+        tmp = _agregar_metadatos(
+            df,
+            sede=meta_encuesta["sede"],
+            carrera=carrera,
+            periodo=periodo,
+            nombre_encuesta=meta_encuesta["nombre_encuesta"],
+            vigencia=meta_encuesta["vigencia"],
+            semestres_habilitados=meta_encuesta["semestres_habilitados"],
+        )
+        tmp.insert(6, "indicador", nombre)
+        exports[nombre] = tmp
+        combinados.append(tmp)
+    df_combinado = pd.concat(combinados, ignore_index=True, sort=False)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    path_combinado = os.path.join(
+        output_dir, f"indicadores_encuestas_evaluacion_pares_{timestamp}.csv"
+    )
+    df_combinado.to_csv(path_combinado, index=False, encoding="utf-8-sig")
+    log.info(
+        "Exportado (coevaluación de pares, único CSV): %s (%s linhas)",
         path_combinado, len(df_combinado),
     )
 

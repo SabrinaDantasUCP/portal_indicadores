@@ -150,6 +150,25 @@ def _ejecutar_autoeval_docente(config: dict) -> dict:
     )
 
 
+def _ejecutar_evaluacion_pares(config: dict) -> dict:
+    parametros = etl.derivar_parametros_periodo(config["periodo"])
+    anho, semestre_bio = parametros["anho"], parametros["semestre_bio"]
+    id_encuesta = config["id_encuesta_externa"]
+
+    etl.exportar_planificacion(anho=anho, semestre=semestre_bio, output_dir=RAW_OUTPUT_DIR)
+    etl.exportar_respuestas_pares(id_encuesta=id_encuesta, output_dir=RAW_OUTPUT_DIR)
+    return etl.generar_indicadores_evaluacion_pares(
+        id_encuesta=id_encuesta,
+        anho=anho,
+        semestre=semestre_bio,
+        carrera=config.get("carrera"),
+        output_dir=RAW_OUTPUT_DIR,
+        offline_plan_csv=os.path.join(RAW_OUTPUT_DIR, "planificacion_raw.csv"),
+        offline_resp_csv=os.path.join(RAW_OUTPUT_DIR, f"respuestas_pares_raw_{id_encuesta}.csv"),
+        offline_encuesta_csv=os.path.join(RAW_OUTPUT_DIR, f"encuesta_pares_raw_{id_encuesta}.csv"),
+    )
+
+
 def ejecutar_config(config: dict) -> dict:
     """Ejecuta el pipeline correspondiente a `config` (una fila de
     pia_encuesta_etl_config) de punta a punta: consulta bio + ERP, calcula
@@ -172,9 +191,10 @@ def ejecutar_config(config: dict) -> dict:
             _escribir_dataset(dataset_name, df_combinado)
             filas = len(df_combinado)
         elif tipo == TIPO_EVALUACION_PARES:
-            raise PipelineNoImplementado(
-                "El pipeline de 'Evaluación de pares' todavía no está implementado."
-            )
+            exports = _ejecutar_evaluacion_pares(config)
+            df_combinado = _combinar_exports(exports)
+            _escribir_dataset(dataset_name, df_combinado)
+            filas = len(df_combinado)
         else:
             raise ValueError(f"tipo_encuesta desconocido: {tipo!r}")
 

@@ -11,9 +11,9 @@ from services.etl import vpn_control
 
 
 TIPO_OPTIONS = [
-    ("ALUMNO_DOCENTE", "Alumno → Docente"),
-    ("AUTOEVAL_DOCENTE", "Autoevaluación Docente"),
-    ("EVALUACION_PARES", "Evaluación de Pares (próximamente)"),
+    ("ALUMNO_DOCENTE", "Alumno → Docente (EV1)"),
+    ("AUTOEVAL_DOCENTE", "Autoevaluación Docente (EV2)"),
+    ("EVALUACION_PARES", "Evaluación de Pares (EV3)"),
 ]
 TIPO_LABELS = dict(TIPO_OPTIONS)
 
@@ -79,11 +79,6 @@ def modal_crear_config():
         options=[code for code, _ in TIPO_OPTIONS],
         format_func=lambda c: TIPO_LABELS[c],
     )
-    if tipo == "EVALUACION_PARES":
-        st.warning(
-            "El flujo de procesamiento de 'Evaluación de Pares' todavía no está implementado. "
-            "Puede registrar la configuración, pero 'Ejecutar ahora' fallará hasta que se implemente."
-        )
 
     c1, c2 = st.columns(2)
     with c1:
