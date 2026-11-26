@@ -16,6 +16,11 @@ VENTAJAS:
 import logging
 import pandas as pd
 
+from services.etl.secciones_periodo_v2 import (
+    SECCIONES_SIN_MATERIAS_V2,
+    SECCIONES_PERIODO_OFICIALES_V2,
+)
+
 log = logging.getLogger(__name__)
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -741,5 +746,78 @@ def aplicar_ajustes_direccion_v2(df_v2):
             df_nuevos = df_nuevos[df.columns]
             df = pd.concat([df, df_nuevos], ignore_index=True)
             log.info("Ajustes V2: %d alumno(s) histórico(s) preservados en 2024/1 Semestre 12.", len(filas_a_agregar))
+
+    # 4. Completar `turma` únicamente en alumnos con 0 materias / turma vacía (SIN SECCIÓN)
+    #    Riesgo cero: no altera ninguna nota, materia, oferta ni docente.
+    anho_arr = pd.to_numeric(df['ano_periodo_letivo'], errors='coerce').fillna(0).astype(int)
+    per_arr = pd.to_numeric(df['periodo_anual_periodo_letivo'], errors='coerce').fillna(0).astype(int)
+    uid_arr = pd.to_numeric(df['usuarios_id'], errors='coerce').fillna(0).astype(int)
+    claves_alumno_periodo = list(zip(anho_arr, per_arr, uid_arr))
+
+    if SECCIONES_SIN_MATERIAS_V2:
+        turma_vals = df['turma'].to_numpy(copy=True)
+        n_completados = 0
+        for idx, k in enumerate(claves_alumno_periodo):
+            t_act = turma_vals[idx]
+            es_vacia = pd.isna(t_act) or str(t_act).strip() == ''
+            if es_vacia and k in SECCIONES_SIN_MATERIAS_V2:
+                turma_vals[idx] = SECCIONES_SIN_MATERIAS_V2[k]
+                n_completados += 1
+        df['turma'] = turma_vals
+        if n_completados:
+            log.info("Ajustes V2: %d registro(s) sin materia completados con su sección oficial.", n_completados)
+
+    # 5. Construir columna fija `seccion_periodo` (sección administrativa oficial por alumno × periodo)
+    #    Preserva 100% intacta la columna `turma` real de cada materia (notas, ofertas y docentes),
+    #    y garantiza que los conteos por (Semestre, Sección) cierren exactos con las tablas oficiales.
+    turma_limpia = df['turma'].fillna('').astype(str).str.strip()
+    sem_alu = pd.to_numeric(df['semestre_alumno'], errors='coerce').fillna(0).astype(int)
+    sem_disc = pd.to_numeric(df['semestre_disciplina'], errors='coerce')
+    es_reg = (
+        (turma_limpia != '')
+        & (~turma_limpia.str.upper().str.contains('CONOCIMIENTO RELEVANTE', na=False))
+    ).astype(int)
+    mismo_sem = (sem_alu == sem_disc).astype(int)
+
+    df_aux = pd.DataFrame({
+        'anho': anho_arr,
+        'per': per_arr,
+        'uid': uid_arr,
+        'turma_c': turma_limpia,
+        'es_reg': es_reg,
+        'mismo_sem': mismo_sem,
+    })
+    cnt = df_aux.groupby(['anho', 'per', 'uid', 'turma_c'], as_index=False).agg(
+        n_mat=('turma_c', 'size'),
+        es_reg=('es_reg', 'max'),
+        mismo_sem=('mismo_sem', 'max'),
+    )
+    mapa_sec_default = (
+        cnt.sort_values(
+            ['anho', 'per', 'uid', 'es_reg', 'mismo_sem', 'n_mat', 'turma_c'],
+            ascending=[True, True, True, False, False, False, True],
+        )
+        .drop_duplicates(['anho', 'per', 'uid'])
+        .set_index(['anho', 'per', 'uid'])['turma_c']
+        .to_dict()
+    )
+
+    sec_periodo_vals = []
+    n_overrides = 0
+    for k in claves_alumno_periodo:
+        if k in SECCIONES_PERIODO_OFICIALES_V2:
+            sec_periodo_vals.append(SECCIONES_PERIODO_OFICIALES_V2[k])
+            n_overrides += 1
+        elif k in SECCIONES_SIN_MATERIAS_V2:
+            sec_periodo_vals.append(SECCIONES_SIN_MATERIAS_V2[k])
+        else:
+            val_def = mapa_sec_default.get(k, '')
+            sec_periodo_vals.append(val_def if val_def else 'SIN SECCIÓN')
+
+    df['seccion_periodo'] = sec_periodo_vals
+    log.info(
+        "Ajustes V2: columna 'seccion_periodo' generada (%d fila(s) alineadas por catálogo oficial).",
+        n_overrides,
+    )
 
     return df
