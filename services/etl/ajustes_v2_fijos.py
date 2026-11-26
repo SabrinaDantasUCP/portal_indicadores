@@ -19,6 +19,7 @@ import pandas as pd
 from services.etl.secciones_periodo_v2 import (
     SECCIONES_SIN_MATERIAS_V2,
     SECCIONES_PERIODO_OFICIALES_V2,
+    SEMESTRES_OFICIALES_V2,
 )
 
 log = logging.getLogger(__name__)
@@ -766,6 +767,18 @@ def aplicar_ajustes_direccion_v2(df_v2):
         df['turma'] = turma_vals
         if n_completados:
             log.info("Ajustes V2: %d registro(s) sin materia completados con su sección oficial.", n_completados)
+
+    # 4b. Ajustar `semestre_alumno` en los 9 casos históricos puntuales validados (2018/2, 2019/1, 2020/1)
+    if SEMESTRES_OFICIALES_V2:
+        sem_vals = df['semestre_alumno'].to_numpy(copy=True)
+        n_sem_mods = 0
+        for idx, k in enumerate(claves_alumno_periodo):
+            if k in SEMESTRES_OFICIALES_V2:
+                sem_vals[idx] = SEMESTRES_OFICIALES_V2[k]
+                n_sem_mods += 1
+        df['semestre_alumno'] = sem_vals
+        if n_sem_mods:
+            log.info("Ajustes V2: %d fila(s) ajustadas en semestre_alumno por catálogo oficial.", n_sem_mods)
 
     # 5. Construir columna fija `seccion_periodo` (sección administrativa oficial por alumno × periodo)
     #    Preserva 100% intacta la columna `turma` real de cada materia (notas, ofertas y docentes),

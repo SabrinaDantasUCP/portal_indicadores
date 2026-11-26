@@ -625,3 +625,17 @@ SECCIONES_PERIODO_OFICIALES_V2 = {
     (2026, 1, 24798): 'H',
     (2026, 1, 27233): 'A',
 }
+
+# Clave: (ano_periodo_letivo, periodo_anual_periodo_letivo, usuarios_id) -> semestre_alumno oficial
+# Corrige los 9 casos históricos puntuales (2018/2, 2019/1 y 2020/1) para conciliación 100% exacta
+SEMESTRES_OFICIALES_V2 = {
+    (2018, 2, 304): 1,    # Gabriela Lissa De Paula (C: 2 -> 1)
+    (2019, 1, 6): 1,      # Fabricio Aramoni (A: 2 -> 1)
+    (2019, 1, 260): 1,    # Fabricio Soares Da Silva Lessa (A: 2 -> 1)
+    (2019, 1, 365): 1,    # Carlos Eduardo Pacheco Ferreira De Souza Bitencourt (B: 2 -> 1)
+    (2019, 1, 571): 1,    # Amanda Diba (B: 2 -> 1)
+    (2019, 1, 609): 1,    # Alexssandra Guimaraes Gomes (C: 2 -> 1)
+    (2019, 1, 673): 2,    # Andre Luiz Santos (C: 3 -> 2)
+    (2019, 1, 4164): 2,   # Diego Ualace Feitoza Barros (B: 3 -> 2)
+    (2020, 1, 8578): 2,   # Paola Cristina Godoy Ribeiro (A: 1 -> 2)
+}
