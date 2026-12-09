@@ -37,7 +37,11 @@ from mysql.connector import Error
 import mysql.connector
 from sqlalchemy import create_engine
 
-from services.etl.alumnos_etl import MAPA_DISCIPLINAS, IDS_AJUSTE_PERIODO_CONVALIDADOS
+from services.etl.alumnos_etl import (
+    CELDAS_AJUSTE_CONVALIDADOS,
+    IDS_AJUSTE_PERIODO_CONVALIDADOS,
+    MAPA_DISCIPLINAS,
+)
 from services.etl.ajustes_v2_fijos import (
     IDS_BAJAS_DEFINITIVAS_V2,
     REASIGNACIONES_NOMINALES_SECCIONES_V2,
@@ -107,7 +111,9 @@ SELECT  m.oferta_disciplina_id,
         s.nome AS sala,
         s.p_local_id,
         p2.nome AS local,
-        m2.usuarios_id
+        m2.usuarios_id,
+        m2.status AS status_matricula_curso,
+        s_al.descricao AS semestre_alumno
 FROM ucp.matricula_disciplina m
 JOIN ucp.periodo_letivo p      ON m.periodo_letivo_id = p.id
 JOIN ucp.matricula_curso m2    ON p.matricula_curso_id = m2.id
@@ -118,6 +124,7 @@ JOIN ucp.turma t               ON o.turma_id = t.id
 JOIN ucp.ano a                 ON p.ano_id = a.id
 JOIN ucp.periodo_anual p3      ON p.periodo_anual_id = p3.id
 JOIN ucp.semestre s2           ON o.semestre_id = s2.id
+LEFT JOIN ucp.semestre s_al    ON p.semestre_id = s_al.id
 LEFT JOIN ucp.sala s           ON o.sala_id = s.id
 LEFT JOIN ucp.p_local p2       ON s.p_local_id = p2.id
 WHERE m.status = 1
@@ -277,9 +284,13 @@ def _matriculados_pool(df_matriculados, ids_activos, pares_activos=None):
     return df_matriculados[mask]
 
 
-def _aplicar_ajustes_pool_v2(pool_base):
-    """Aplica sobre el pool V2 las bajas definitivas históricas RUES y las
-    reasignaciones nominales de sección definidas en ajustes_v2_fijos.py.
+def _aplicar_ajustes_pool_v2(pool_base, pares_activos=None):
+    """Aplica sobre el pool V2 los criterios oficiales de población V2:
+    1. Exclusión de cursos eliminados (`status_matricula_curso == 5`).
+    2. Desplazamiento estricto de convalidados solo en las 6 celdas de
+       `CELDAS_AJUSTE_CONVALIDADOS` (alineado con `alumnos_etl.py`).
+    3. Bajas definitivas históricas RUES (`IDS_BAJAS_DEFINITIVAS_V2`).
+    4. Reasignaciones nominales de sección/oferta (`REASIGNACIONES_NOMINALES_SECCIONES_V2`).
 
     Retorna una copia ajustada del pool con los `oferta_disciplina_id` y `turma`
     actualizados para recalcular `matriculados` por oferta en V2.
@@ -289,8 +300,44 @@ def _aplicar_ajustes_pool_v2(pool_base):
 
     pool_ajustado = pool_base.copy()
 
-    # 1. Excluir bajas definitivas históricas RUES
-    if IDS_BAJAS_DEFINITIVAS_V2:
+    # 1. Excluir matrículas de curso con estado Eliminado (status = 5)
+    if "status_matricula_curso" in pool_ajustado.columns:
+        st_mc = pd.to_numeric(pool_ajustado["status_matricula_curso"], errors="coerce")
+        n_prev = len(pool_ajustado)
+        pool_ajustado = pool_ajustado[st_mc.ne(5)].copy()
+        n_elim_st = n_prev - len(pool_ajustado)
+        if n_elim_st:
+            log.info("Asistencias V2: %d matrícula(s) excluidas por status_matricula_curso=5.", n_elim_st)
+
+    # 2. Alinear convalidados estrictamente con CELDAS_AJUSTE_CONVALIDADOS
+    if pares_activos and "semestre_alumno" in pool_ajustado.columns and not pool_ajustado.empty:
+        uids = pd.to_numeric(pool_ajustado["usuarios_id"], errors="coerce").astype("Int64")
+        es_conv = uids.isin(IDS_AJUSTE_PERIODO_CONVALIDADOS)
+        if es_conv.any():
+            periodo_eff = (
+                pd.to_numeric(pool_ajustado["ano"], errors="coerce").astype("Int64").astype(str)
+                + "."
+                + pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce").astype("Int64").astype(str)
+            )
+            sem_al = pd.to_numeric(pool_ajustado["semestre_alumno"], errors="coerce")
+            for p_orig, sem_celda, p_dest in CELDAS_AJUSTE_CONVALIDADOS:
+                m_celda = es_conv & (periodo_eff == p_orig) & (sem_al == sem_celda)
+                if m_celda.any():
+                    periodo_eff = periodo_eff.mask(m_celda, p_dest)
+
+            claves_validas = set(pares_activos.keys())
+            mantener = [
+                (not c) or (pd.notna(u) and (int(u), p) in claves_validas)
+                for c, u, p in zip(es_conv.to_numpy(), uids, periodo_eff)
+            ]
+            n_prev = len(pool_ajustado)
+            pool_ajustado = pool_ajustado[mantener].copy()
+            n_elim_conv = n_prev - len(pool_ajustado)
+            if n_elim_conv:
+                log.info("Asistencias V2: %d matrícula(s) ajustadas por CELDAS_AJUSTE_CONVALIDADOS.", n_elim_conv)
+
+    # 3. Excluir bajas definitivas históricas RUES
+    if IDS_BAJAS_DEFINITIVAS_V2 and not pool_ajustado.empty:
         uids = pd.to_numeric(pool_ajustado["usuarios_id"], errors="coerce")
         n_prev = len(pool_ajustado)
         pool_ajustado = pool_ajustado[~uids.isin(IDS_BAJAS_DEFINITIVAS_V2)].copy()
@@ -298,7 +345,7 @@ def _aplicar_ajustes_pool_v2(pool_base):
         if n_elim:
             log.info("Asistencias V2: %d matrícula(s) excluidas por bajas definitivas RUES.", n_elim)
 
-    # 2. Aplicar reasignaciones nominales de sección/oferta
+    # 4. Aplicar reasignaciones nominales de sección/oferta
     if REASIGNACIONES_NOMINALES_SECCIONES_V2 and not pool_ajustado.empty:
         anho_arr = pd.to_numeric(pool_ajustado["ano"], errors="coerce").fillna(0).astype(int)
         per_arr = pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce").fillna(0).astype(int)
@@ -331,7 +378,7 @@ def _aplicar_ajustes_pool_v2(pool_base):
     return pool_ajustado
 
 
-def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base):
+def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base, pares_activos=None):
     """Alinea `matriculados` de V2 con bajas y reasignaciones de sección,
     preservando el porcentaje de asistencia (`porc_presencia`) previo al ajuste
     y garantizando que el porcentaje nunca exceda el 100%.
@@ -344,7 +391,7 @@ def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base):
         df_final["presentes"] / df_final["matriculados"].replace(0, np.nan)
     ).clip(lower=0.0, upper=1.0).fillna(0.0)
 
-    pool_ajustado = _aplicar_ajustes_pool_v2(pool_base)
+    pool_ajustado = _aplicar_ajustes_pool_v2(pool_base, pares_activos=pares_activos)
     mat_ajustado = (
         pool_ajustado.groupby("oferta_disciplina_id")["usuarios_id"]
         .nunique()
@@ -408,7 +455,7 @@ def agregar_syseduca(df_detalle, df_matriculados, ids_activos=None, df_disciplin
     df_final = df_final.merge(total_matriculados, on="oferta_disciplina_id", how="left")
 
     if ids_activos is not None:
-        df_final = _aplicar_metricas_v2_preservando_porcentaje(df_final, pool)
+        df_final = _aplicar_metricas_v2_preservando_porcentaje(df_final, pool, pares_activos=pares_activos)
     else:
         df_final["ausentes"] = (df_final["matriculados"] - df_final["presentes"]).clip(lower=0)
         df_final["porc_presencia"] = (
@@ -627,7 +674,7 @@ def agregar_biometria(df_detalle, df_matriculados, ids_activos=None, df_discipli
 
     df_final["presentes"] = df_final["presentes"].fillna(0)
     if ids_activos is not None:
-        df_final = _aplicar_metricas_v2_preservando_porcentaje(df_final, pool)
+        df_final = _aplicar_metricas_v2_preservando_porcentaje(df_final, pool, pares_activos=pares_activos)
     else:
         df_final["ausentes"] = (df_final["matriculados"] - df_final["presentes"]).clip(lower=0)
         df_final["porc_presencia"] = (
