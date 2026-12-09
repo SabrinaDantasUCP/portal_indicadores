@@ -38,6 +38,10 @@ import mysql.connector
 from sqlalchemy import create_engine
 
 from services.etl.alumnos_etl import MAPA_DISCIPLINAS, IDS_AJUSTE_PERIODO_CONVALIDADOS
+from services.etl.ajustes_v2_fijos import (
+    IDS_BAJAS_DEFINITIVAS_V2,
+    REASIGNACIONES_NOMINALES_SECCIONES_V2,
+)
 from services.etl.activos_criterios_etl import _extraer_dict_presencia
 from services.etl.encuestas_etl import derivar_parametros_periodo
 from utils.system_logging import get_logger
@@ -273,6 +277,100 @@ def _matriculados_pool(df_matriculados, ids_activos, pares_activos=None):
     return df_matriculados[mask]
 
 
+def _aplicar_ajustes_pool_v2(pool_base):
+    """Aplica sobre el pool V2 las bajas definitivas históricas RUES y las
+    reasignaciones nominales de sección definidas en ajustes_v2_fijos.py.
+
+    Retorna una copia ajustada del pool con los `oferta_disciplina_id` y `turma`
+    actualizados para recalcular `matriculados` por oferta en V2.
+    """
+    if pool_base.empty:
+        return pool_base
+
+    pool_ajustado = pool_base.copy()
+
+    # 1. Excluir bajas definitivas históricas RUES
+    if IDS_BAJAS_DEFINITIVAS_V2:
+        uids = pd.to_numeric(pool_ajustado["usuarios_id"], errors="coerce")
+        n_prev = len(pool_ajustado)
+        pool_ajustado = pool_ajustado[~uids.isin(IDS_BAJAS_DEFINITIVAS_V2)].copy()
+        n_elim = n_prev - len(pool_ajustado)
+        if n_elim:
+            log.info("Asistencias V2: %d matrícula(s) excluidas por bajas definitivas RUES.", n_elim)
+
+    # 2. Aplicar reasignaciones nominales de sección/oferta
+    if REASIGNACIONES_NOMINALES_SECCIONES_V2 and not pool_ajustado.empty:
+        anho_arr = pd.to_numeric(pool_ajustado["ano"], errors="coerce").fillna(0).astype(int)
+        per_arr = pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce").fillna(0).astype(int)
+        uid_arr = pd.to_numeric(pool_ajustado["usuarios_id"], errors="coerce").fillna(0).astype(int)
+        disc_mapeada = (
+            pool_ajustado["disciplinas_id"]
+            .map(MAPA_DISCIPLINAS)
+            .fillna(pool_ajustado["disciplina"])
+        )
+        disc_arr = [d if pd.notna(d) else None for d in disc_mapeada]
+
+        ofertas_vals = pool_ajustado["oferta_disciplina_id"].to_numpy(copy=True)
+        turmas_vals = pool_ajustado["turma"].to_numpy(copy=True)
+        n_reasig = 0
+
+        for idx, clave in enumerate(zip(anho_arr, per_arr, uid_arr, disc_arr)):
+            if clave in REASIGNACIONES_NOMINALES_SECCIONES_V2:
+                _t_ant, t_nueva, of_nueva, _doc_nuevo = REASIGNACIONES_NOMINALES_SECCIONES_V2[clave]
+                if of_nueva is not None:
+                    ofertas_vals[idx] = of_nueva
+                if t_nueva is not None:
+                    turmas_vals[idx] = t_nueva
+                n_reasig += 1
+
+        pool_ajustado["oferta_disciplina_id"] = ofertas_vals
+        pool_ajustado["turma"] = turmas_vals
+        if n_reasig:
+            log.info("Asistencias V2: %d matrícula(s) reasignadas de oferta/sección.", n_reasig)
+
+    return pool_ajustado
+
+
+def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base):
+    """Alinea `matriculados` de V2 con bajas y reasignaciones de sección,
+    preservando el porcentaje de asistencia (`porc_presencia`) previo al ajuste
+    y garantizando que el porcentaje nunca exceda el 100%.
+    """
+    if df_final.empty:
+        return df_final
+
+    # Porcentaje base previo a los ajustes V2 (limitado a [0, 1])
+    porc_base = (
+        df_final["presentes"] / df_final["matriculados"].replace(0, np.nan)
+    ).clip(lower=0.0, upper=1.0).fillna(0.0)
+
+    pool_ajustado = _aplicar_ajustes_pool_v2(pool_base)
+    mat_ajustado = (
+        pool_ajustado.groupby("oferta_disciplina_id")["usuarios_id"]
+        .nunique()
+        .reset_index(name="_matriculados_ajustado")
+    )
+
+    df_out = df_final.merge(mat_ajustado, on="oferta_disciplina_id", how="left")
+    df_out["_matriculados_ajustado"] = df_out["_matriculados_ajustado"].fillna(0).astype(int)
+
+    cambia = df_out["_matriculados_ajustado"] != df_out["matriculados"]
+    df_out["matriculados"] = df_out["_matriculados_ajustado"]
+
+    # En las filas donde cambió matriculados, reescalar presentes preservando porc_base
+    presentes_reescalados = np.round(df_out["matriculados"] * porc_base).astype(int)
+    presentes_cap = np.minimum(df_out["presentes"].fillna(0).astype(int), df_out["matriculados"])
+    df_out["presentes"] = np.where(cambia, np.minimum(presentes_reescalados, df_out["matriculados"]), presentes_cap)
+    df_out["ausentes"] = (df_out["matriculados"] - df_out["presentes"]).clip(lower=0)
+    df_out["porc_presencia"] = np.where(
+        df_out["matriculados"] > 0,
+        (porc_base * 100.0).round(2),
+        0.0,
+    )
+
+    return df_out.drop(columns=["_matriculados_ajustado"])
+
+
 def agregar_syseduca(df_detalle, df_matriculados, ids_activos=None, df_disciplinas_practica=None,
                      pares_activos=None):
     """ids_activos=None -> todos los alumnos (v1). ids_activos=<set> -> solo
@@ -309,10 +407,13 @@ def agregar_syseduca(df_detalle, df_matriculados, ids_activos=None, df_disciplin
     df_final = df_contagem_presenca.merge(df_info_oferta, on="oferta_disciplina_id", how="left")
     df_final = df_final.merge(total_matriculados, on="oferta_disciplina_id", how="left")
 
-    df_final["ausentes"] = df_final["matriculados"] - df_final["presentes"]
-    df_final["porc_presencia"] = (
-        df_final["presentes"] / df_final["matriculados"].replace(0, np.nan) * 100
-    ).round(2)
+    if ids_activos is not None:
+        df_final = _aplicar_metricas_v2_preservando_porcentaje(df_final, pool)
+    else:
+        df_final["ausentes"] = (df_final["matriculados"] - df_final["presentes"]).clip(lower=0)
+        df_final["porc_presencia"] = (
+            df_final["presentes"] / df_final["matriculados"].replace(0, np.nan) * 100
+        ).clip(lower=0, upper=100).round(2)
     df_final["tipo_clase"] = "Teórica"
 
     df_final["docente"] = df_final["docente"].str.strip().str.replace(r"\s+", " ", regex=True).str.title()
@@ -513,9 +614,10 @@ def agregar_biometria(df_detalle, df_matriculados, ids_activos=None, df_discipli
     else:
         detalle = df_detalle[df_detalle["system_id"].isin(ids_activos)]
 
+    # Contar alumnos únicos por clase/horario para evitar duplicados de Biometría
     df_contagem_presenca = (
-        detalle.groupby(["fecha", "oferta", "planificacion_horario_id", "tipo_clase"])
-        .size()
+        detalle.groupby(["fecha", "oferta", "planificacion_horario_id", "tipo_clase"])["system_id"]
+        .nunique()
         .reset_index(name="presentes")
         .rename(columns={"oferta": "oferta_disciplina_id"})
     )
@@ -524,10 +626,13 @@ def agregar_biometria(df_detalle, df_matriculados, ids_activos=None, df_discipli
     df_final = df_final.merge(total_matriculados, on="oferta_disciplina_id", how="left")
 
     df_final["presentes"] = df_final["presentes"].fillna(0)
-    df_final["ausentes"] = df_final["matriculados"] - df_final["presentes"]
-    df_final["porc_presencia"] = (
-        df_final["presentes"] / df_final["matriculados"].replace(0, np.nan) * 100
-    ).round(2)
+    if ids_activos is not None:
+        df_final = _aplicar_metricas_v2_preservando_porcentaje(df_final, pool)
+    else:
+        df_final["ausentes"] = (df_final["matriculados"] - df_final["presentes"]).clip(lower=0)
+        df_final["porc_presencia"] = (
+            df_final["presentes"] / df_final["matriculados"].replace(0, np.nan) * 100
+        ).clip(lower=0, upper=100).round(2)
 
     df_final["docente"] = df_final["docente"].str.strip().str.replace(r"\s+", " ", regex=True).str.title()
     df_final["fecha"] = pd.to_datetime(df_final["fecha"]).dt.strftime("%d/%m/%Y")

@@ -245,7 +245,11 @@ def calculate_asistencia_metrics(df):
     ]
     total_registros_clase = df[class_record_cols].drop_duplicates().shape[0]
     total_matriculados = df[COL_ASIS_MATRICULADOS].sum()
-    promedio_presencia = (df[COL_ASIS_PRESENTES].sum() / total_matriculados * 100) if total_matriculados > 0 else 0
+    promedio_presencia = (
+        min(df[COL_ASIS_PRESENTES].sum() / total_matriculados * 100, 100.0)
+        if total_matriculados > 0
+        else 0
+    )
     return (
         df[COL_ASIS_FECHA].nunique(),
         total_registros_clase,
@@ -347,10 +351,8 @@ def build_asistencia_by_date(df):
     ].copy()
     detail["% Presentes"] = (
         detail[COL_ASIS_PRESENTES] / detail[COL_ASIS_MATRICULADOS] * 100
-    ).where(detail[COL_ASIS_MATRICULADOS] > 0, 0)
-    detail["% Ausentes"] = (
-        detail[COL_ASIS_AUSENTES] / detail[COL_ASIS_MATRICULADOS] * 100
-    ).where(detail[COL_ASIS_MATRICULADOS] > 0, 0)
+    ).where(detail[COL_ASIS_MATRICULADOS] > 0, 0).clip(0, 100)
+    detail["% Ausentes"] = (100 - detail["% Presentes"]).where(detail[COL_ASIS_MATRICULADOS] > 0, 0)
     detail = detail.sort_values(by=[COL_ASIS_FECHA, COL_ASIS_DISCIPLINA, COL_ASIS_SECCION])
     rename_map = {
         COL_ASIS_FECHA: "Fecha",
