@@ -46,6 +46,10 @@ from services.etl.ajustes_v2_fijos import (
     IDS_BAJAS_DEFINITIVAS_V2,
     REASIGNACIONES_NOMINALES_SECCIONES_V2,
 )
+from services.etl.secciones_periodo_v2 import (
+    IDS_MOVER_2022_2_SEM8_B_A_C,
+    RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2,
+)
 from services.etl.activos_criterios_etl import _extraer_dict_presencia
 from services.etl.encuestas_etl import derivar_parametros_periodo
 from utils.system_logging import get_logger
@@ -375,6 +379,40 @@ def _aplicar_ajustes_pool_v2(pool_base, pares_activos=None):
         if n_reasig:
             log.info("Asistencias V2: %d matrícula(s) reasignadas de oferta/sección.", n_reasig)
 
+    # 5. Reasignar los 3 alumnos de 2022/2 Semestre 8 de Sección B -> Sección C
+    if IDS_MOVER_2022_2_SEM8_B_A_C and not pool_ajustado.empty:
+        anho_arr = pd.to_numeric(pool_ajustado["ano"], errors="coerce").fillna(0).astype(int)
+        per_arr = pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce").fillna(0).astype(int)
+        sem_d_arr = pd.to_numeric(pool_ajustado["semestre_disciplina"], errors="coerce").fillna(0).astype(int)
+        turma_c = pool_ajustado["turma"].fillna("").astype(str).str.strip()
+        uid_arr = pd.to_numeric(pool_ajustado["usuarios_id"], errors="coerce").fillna(0).astype(int)
+
+        # Mapa disciplina -> oferta_disciplina_id destino en 2022/2 Sem 8 Sección C
+        mask_dest_c = (anho_arr == 2022) & (per_arr == 2) & (sem_d_arr == 8) & (turma_c == "C")
+        mapa_disc_a_of_c = (
+            pool_ajustado.loc[mask_dest_c, ["disciplinas_id", "oferta_disciplina_id"]]
+            .drop_duplicates("disciplinas_id")
+            .set_index("disciplinas_id")["oferta_disciplina_id"]
+            .to_dict()
+        )
+        mask_src_b = (
+            (anho_arr == 2022)
+            & (per_arr == 2)
+            & (sem_d_arr == 8)
+            & (turma_c == "B")
+            & (uid_arr.isin(IDS_MOVER_2022_2_SEM8_B_A_C))
+        )
+        if mask_src_b.any() and mapa_disc_a_of_c:
+            n_mov_bc = 0
+            for idx_row in pool_ajustado.index[mask_src_b]:
+                disc_id = pool_ajustado.at[idx_row, "disciplinas_id"]
+                if disc_id in mapa_disc_a_of_c:
+                    pool_ajustado.at[idx_row, "oferta_disciplina_id"] = mapa_disc_a_of_c[disc_id]
+                    pool_ajustado.at[idx_row, "turma"] = "C"
+                    n_mov_bc += 1
+            if n_mov_bc:
+                log.info("Asistencias V2: %d matrícula(s) movidas de 2022/2 Sem 8 B -> C.", n_mov_bc)
+
     return pool_ajustado
 
 
@@ -414,6 +452,17 @@ def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base, pares_activ
         (porc_base * 100.0).round(2),
         0.0,
     )
+
+    # Aplicar renombramientos fijos de sección V2 en una sola pasada simultánea
+    if RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2 and "seccion" in df_out.columns:
+        a_arr = pd.to_numeric(df_out["anho"], errors="coerce").fillna(0).astype(int)
+        p_arr = pd.to_numeric(df_out["periodo_anual"], errors="coerce").fillna(0).astype(int)
+        s_arr = pd.to_numeric(df_out["semestre_asignatura"], errors="coerce").fillna(0).astype(int)
+        sec_arr = df_out["seccion"].fillna("").astype(str).str.strip()
+        df_out["seccion"] = [
+            RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2.get((int(a), int(p), int(s), sec), sec)
+            for a, p, s, sec in zip(a_arr, p_arr, s_arr, sec_arr)
+        ]
 
     return df_out.drop(columns=["_matriculados_ajustado"])
 

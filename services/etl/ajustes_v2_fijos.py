@@ -17,6 +17,7 @@ import logging
 import pandas as pd
 
 from services.etl.secciones_periodo_v2 import (
+    REGLAS_SECCION_PERIODO_V2,
     SECCIONES_SIN_MATERIAS_V2,
     SECCIONES_PERIODO_OFICIALES_V2,
     SEMESTRES_OFICIALES_V2,
@@ -827,10 +828,32 @@ def aplicar_ajustes_direccion_v2(df_v2):
             val_def = mapa_sec_default.get(k, '')
             sec_periodo_vals.append(val_def if val_def else 'SIN SECCIÓN')
 
-    df['seccion_periodo'] = sec_periodo_vals
+    # 5b. Aplicar reglas fijas de unificación/renombramiento de `seccion_periodo`
+    #     (una sola pasada simultánea) y unificación de Titulación en 2025/2 Semestre 12
+    sec_periodo_final = []
+    n_reglas = 0
+    for a_i, p_i, s_i, sec_val in zip(anho_arr, per_arr, sem_alu, sec_periodo_vals):
+        clave_regla = (int(a_i), int(p_i), int(s_i), sec_val)
+        if clave_regla in REGLAS_SECCION_PERIODO_V2:
+            sec_nuevo = REGLAS_SECCION_PERIODO_V2[clave_regla]
+            n_reglas += 1
+        elif int(a_i) == 2025 and int(p_i) == 2 and int(s_i) == 12:
+            sec_norm = sec_val.upper().replace('Ó', 'O').strip()
+            if sec_norm.startswith('TITULACION '):
+                sec_nuevo = sec_norm
+                if sec_nuevo != sec_val:
+                    n_reglas += 1
+            else:
+                sec_nuevo = sec_val
+        else:
+            sec_nuevo = sec_val
+        sec_periodo_final.append(sec_nuevo)
+
+    df['seccion_periodo'] = sec_periodo_final
     log.info(
-        "Ajustes V2: columna 'seccion_periodo' generada (%d fila(s) alineadas por catálogo oficial).",
+        "Ajustes V2: columna 'seccion_periodo' generada (%d overrides nominales, %d filas por reglas de unificación).",
         n_overrides,
+        n_reglas,
     )
 
     return df

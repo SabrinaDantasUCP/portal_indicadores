@@ -624,6 +624,55 @@ SECCIONES_PERIODO_OFICIALES_V2 = {
     (2026, 1, 24378): 'B',
     (2026, 1, 24798): 'H',
     (2026, 1, 27233): 'A',
+    # 2022/2 Semestre 8: reducir Sección B (103 -> 100) pasando 3 alumnos a Sección C (86 -> 89)
+    (2022, 2, 13815): 'C',  # Pedro Henrique Pelegati Batista (B -> C)
+    (2022, 2, 13819): 'C',  # Sandy Eduarda Oliveira Reis (B -> C)
+    (2022, 2, 15600): 'C',  # Kyziz Alzira Gouveia De Paiva (B -> C)
+}
+
+# Alumnos de 2022/2 Semestre 8 reasignados de B -> C (compartido con asistencias_etl.py)
+IDS_MOVER_2022_2_SEM8_B_A_C = {13815, 13819, 15600}
+
+# Reglas de unificación y renombramiento de `seccion_periodo` por (anho, periodo, semestre_alumno, seccion_origen)
+# Se aplican en una sola pasada simultánea (sin encadenamiento) para preservar 100% las notas y ofertas.
+REGLAS_SECCION_PERIODO_V2 = {
+    # 2022/1
+    (2022, 1, 1, 'L'): 'J - Tarde',
+    (2022, 1, 1, 'PJC'): 'J - Tarde',
+    (2022, 1, 2, 'G'): 'F - Turno tarde',
+    (2022, 1, 2, 'H'): 'F - Turno tarde',
+    (2022, 1, 2, 'I'): 'F - Turno tarde',
+    (2022, 1, 4, 'E'): 'B',
+    (2022, 1, 4, 'F'): 'B',
+    (2022, 1, 6, 'D'): 'D- INTEGRAL',
+    (2022, 1, 7, 'E- integral DESACTIVAR'): 'E',
+    (2022, 1, 8, 'B - INTEGRAL DESACT'): 'C',
+    (2022, 1, 8, 'D'): 'C',
+    (2022, 1, 10, 'B'): 'A',
+    # 2022/2
+    (2022, 2, 2, 'J'): 'J - Tarde',
+    (2022, 2, 3, 'G'): 'E',
+    (2022, 2, 4, 'H'): 'H - Vespertino',
+    (2022, 2, 6, 'G'): 'G- INTEGRAL',
+    (2022, 2, 7, 'D'): 'D- INTEGRAL',
+    (2022, 2, 8, 'E'): 'D',
+    # 2025/1 Semestre 6 (corrimiento simultáneo: C->B, D->C, E->D, vieja B->D)
+    (2025, 1, 6, 'B'): 'D',
+    (2025, 1, 6, 'C'): 'B',
+    (2025, 1, 6, 'D'): 'C',
+    (2025, 1, 6, 'E'): 'D',
+    # 2025/2 Semestre 12 (unificar A dentro de TITULACION A)
+    (2025, 2, 12, 'A'): 'TITULACION A',
+}
+
+# Renombramientos equivalentes de `seccion` en asistencia_unificada_v2
+# Clave: (anho, periodo_anual, semestre_asignatura, seccion_origen) -> seccion_destino
+RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2 = {
+    (2022, 1, 7, 'E- integral DESACTIVAR'): 'E',
+    (2022, 1, 8, 'B - INTEGRAL DESACT'): 'C',
+    (2025, 1, 6, 'C'): 'B',
+    (2025, 1, 6, 'D'): 'C',
+    (2025, 1, 6, 'E'): 'D',
 }
 
 # Clave: (ano_periodo_letivo, periodo_anual_periodo_letivo, usuarios_id) -> semestre_alumno oficial
