@@ -1,6 +1,10 @@
 from html import escape
+import json
+from pathlib import Path
 
 import streamlit as st
+from pandas.api.types import is_any_real_numeric_dtype
+from streamlit.components.v1 import declare_component
 
 from utils import db_pia
 
@@ -138,12 +142,98 @@ COLOR_NEUTRO = "#94a3b8"
 
 
 
+_SELECTOR_ENLACE = ':is(.portal-enlace, [class*="st-key-portal_enlace_"] [data-testid="stButton"] button)'
+ESTILOS_ENLACES = f"""
+{_SELECTOR_ENLACE} {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: .3rem;
+    min-height: 1.75rem;
+    padding: 0 .125rem;
+    border: 0;
+    border-radius: .25rem;
+    background: transparent;
+    color: {COLOR_PRIMARIO};
+    font: inherit;
+    font-size: .875rem;
+    font-weight: 400;
+    line-height: 1.4;
+    text-align: left;
+    cursor: pointer;
+    transition: color 140ms ease, font-weight 140ms ease;
+}}
+{_SELECTOR_ENLACE} :is(.portal-enlace-texto, p) {{
+    color: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    text-align: left;
+    text-decoration: underline;
+    text-underline-offset: .16em;
+}}
+{_SELECTOR_ENLACE} :is(.portal-enlace-icono, [data-testid="stIconMaterial"]) {{
+    color: inherit;
+    transition: transform 140ms ease;
+}}
+{_SELECTOR_ENLACE}:enabled:is(:hover, :focus-visible) {{
+    background: transparent;
+    color: #003366;
+    font-weight: 700;
+}}
+{_SELECTOR_ENLACE}:enabled:is(:hover, :focus-visible) :is(.portal-enlace-icono, [data-testid="stIconMaterial"]) {{
+    transform: translateX(2px);
+}}
+{_SELECTOR_ENLACE}:focus-visible {{
+    outline: 2px solid {COLOR_PRIMARIO};
+    outline-offset: 2px;
+}}
+@media (prefers-reduced-motion: reduce) {{
+    {_SELECTOR_ENLACE}, {_SELECTOR_ENLACE} * {{
+        transition: none;
+        transform: none;
+    }}
+}}
+"""
+
+_tabla_enlaces = declare_component(
+    "tabla_enlaces",
+    path=str(Path(__file__).resolve().parents[1] / "assets" / "components" / "tabla_enlaces"),
+)
+
+
+def boton_enlace(texto, *, key, contenedor=st, volver=False, width="content", disabled=False):
+    """Acción que abre otra página con el estilo de enlace del portal."""
+    icono = "arrow_left" if volver else "arrow_right"
+    return contenedor.button(
+        texto, key=f"portal_enlace_{key}", type="tertiary", icon=f":material/{icono}:",
+        width=width, disabled=disabled,
+    )
+
+
+def tabla_con_enlaces(datos, titulos, *, columna_enlace, id_fila, formatos, key, etiqueta_tabla, ocultar_id=False):
+    """Muestra la tabla y devuelve el ID de la fila cuyo enlace se pulsó."""
+    return _tabla_enlaces(
+        columnas=[
+            {
+                "campo": campo,
+                "titulo": titulos.get(campo, campo),
+                "numerica": campo in formatos or is_any_real_numeric_dtype(datos[campo].dtype),
+            }
+            for campo in datos.columns if campo != id_fila or not ocultar_id
+        ],
+        filas=json.loads(datos.to_json(orient="records")), columna_enlace=columna_enlace,
+        id_fila=id_fila, formatos=formatos, estilo=ESTILOS_ENLACES,
+        etiqueta_tabla=etiqueta_tabla, default=None, key=key,
+    )
+
+
 def aplicar_estilos_indicador():
     """CSS común de las páginas de indicadores (tarjetas, cabecera, botones
     de descarga, tablas). Idempotente: se puede llamar en cada render."""
     st.markdown(
         f"""
         <style>
+        {ESTILOS_ENLACES}
         [data-testid="stElementToolbar"] {{ display: none; }}
         div[data-testid="stDownloadButton"] button {{
             min-height: 46px !important; border-radius: 10px !important; font-weight: 600 !important;

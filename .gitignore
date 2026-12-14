@@ -50,5 +50,6 @@ informes/
 GEMINI.md
 iniciar_portal.bat
 *.html
+!assets/components/tabla_enlaces/index.html
 
 .atl/

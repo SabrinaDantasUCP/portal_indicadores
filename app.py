@@ -17,6 +17,7 @@ from utils import db_pia
 from utils.data_loader import data_file_mtime, get_current_version, set_current_version
 from utils.menu_config import (
     ACCOUNT_PAGES,
+    indicadores_para_version,
     ADMINISTRACION,
     ADMIN_ETL_GROUP,
     ADMIN_PAGES,
@@ -86,10 +87,10 @@ MODULES = LazyModulesDict()
 # 2. FUNÇÕES DE PÁGINA (WRAPPERS)
 # -------------------------------
 
-def render_page(module):
+def render_page(module, **opciones):
     """Función genérica para renderizar un módulo o mostrar error."""
     if hasattr(module, 'render'):
-        module.render()
+        module.render(**opciones)
     else:
         # Se for um Placeholder, ele tem .render(), então cai no if acima.
         # Se for um módulo real mas sem função render, cai aqui.
@@ -246,18 +247,22 @@ p_login = st.Page(page_login, title="Iniciar sesión", url_path="login")
 ALL_PAGES = {}
 
 # Función auxiliar para crear y registrar páginas con carga diferida
-def create_page(module_name, title, url_slug, category, custom_render_name=None):
+def create_page(module_name, title, url_slug, category, custom_render_name=None, page_links=None):
     # Crea una función que importa el módulo únicamente al renderizar la página
     def page_func():
         module_obj = MODULES[module_name]
+        opciones = {
+            argumento: ALL_PAGES[page_key(category, titulo)]
+            for argumento, titulo in (page_links or {}).items()
+        }
         if custom_render_name:
             custom_render = getattr(module_obj, custom_render_name, None)
             if custom_render:
-                custom_render()
+                custom_render(**opciones)
             else:
                 st.warning(f"El módulo '{module_name}' no tiene la función '{custom_render_name}()'.")
         else:
-            render_page(module_obj)
+            render_page(module_obj, **opciones)
     
     # Crea la página
     page = st.Page(page_func, title=title, url_path=url_slug)
@@ -274,6 +279,7 @@ def register_page_from_config(category, page_config):
         page_config["slug"],
         category,
         custom_render_name=page_config.get("custom_render"),
+        page_links=page_config.get("page_links"),
     )
 
 
@@ -285,7 +291,8 @@ for category, page_config in iter_page_configs():
 # categorías que corresponden a un indicador (para saber, dado el slug
 # actual, qué rama del árbol de la barra lateral abrir por defecto).
 SLUG_LOOKUP = slug_lookup()
-INDICATOR_TARGET_CATEGORIES = {indicator["target_category"] for indicator in INDICADORES_VERSION}
+PAGE_CONFIG_BY_SLUG = {page["slug"]: page for _, page in iter_page_configs()}
+INDICATORS_BY_CATEGORY = {indicator["target_category"]: indicator for indicator in INDICADORES_VERSION}
 
 # -------------------------------
 # 4. NAVEGAÇÃO "OCULTA" (st.navigation)
@@ -353,6 +360,34 @@ def main():
     # -------------------------------
     current_slug = getattr(pg, "url_path", "")
     active_category, active_title = SLUG_LOOKUP.get(current_slug, (None, None))
+    user_perms = set(st.session_state.get("permisos") or [])
+
+    def has_indicator_permission(version, indicator):
+        if st.session_state.rol != 'LEITURA':
+            return True
+        return (
+            version_permission_key(version) in user_perms
+            or permission_key(version, indicator) in user_perms
+        )
+
+    def has_page_permission(version, page_config):
+        required_indicator = page_config.get("requires_indicator")
+        return not required_indicator or has_indicator_permission(version, required_indicator)
+
+    active_indicator = INDICATORS_BY_CATEGORY.get(active_category)
+    if active_indicator and "versions" in active_indicator:
+        allowed_versions = [
+            version_permission_key(version)
+            for version in active_indicator["versions"]
+            if has_indicator_permission(version, active_indicator)
+            and has_page_permission(version, PAGE_CONFIG_BY_SLUG[current_slug])
+        ]
+        if not allowed_versions:
+            st.warning("Tu cuenta no tiene permiso para ver este indicador.")
+            st.page_link(p_home, label="Volver a Inicio")
+            st.stop()
+        if get_current_version() not in allowed_versions:
+            set_current_version(allowed_versions[0])
 
     with st.sidebar:
         st.markdown(
@@ -438,6 +473,94 @@ def main():
             section[data-testid="stSidebar"] div[data-testid="stButton"] button[kind="primary"]:hover {
                 background-color: #0059b3;
             }
+
+            .st-key-sidebar_navigation {
+                --navigation-indent: 1.125rem;
+                --navigation-guide: #8ba7c2;
+                margin-inline: -0.375rem;
+                width: calc(100% + 0.75rem);
+            }
+            .st-key-sidebar_navigation > [data-testid="stLayoutWrapper"] {
+                border-block-start: 1px solid #dce4ed;
+                padding-block: 0.15rem;
+            }
+            [data-testid="stSidebar"] .st-key-sidebar_navigation [data-testid="stButton"] button {
+                min-height: 2.35rem;
+                padding: 0.35rem 0.5rem;
+                text-align: start;
+                gap: 0;
+            }
+            .st-key-sidebar_navigation button [data-testid="stMarkdownContainer"] {
+                min-width: 0;
+            }
+            .st-key-sidebar_navigation button [data-testid="stMarkdownContainer"] p {
+                font-size: 0.875rem;
+                line-height: 1.25;
+                font-weight: inherit;
+                text-align: start;
+                overflow-wrap: anywhere;
+            }
+            [data-testid="stSidebar"] .st-key-sidebar_navigation > [data-testid="stElementContainer"] button,
+            [data-testid="stSidebar"] .st-key-sidebar_navigation > [data-testid="stLayoutWrapper"]
+                > [data-testid="stVerticalBlock"] > :first-child button,
+            [data-testid="stSidebar"] .st-key-sidebar_navigation button[kind="primary"] {
+                font-weight: 600;
+            }
+            [data-testid="stSidebar"] .st-key-sidebar_navigation
+                [class*="st-key-sidebar_page_branch_"]:has(button[kind="primary"])
+                > [data-testid="stElementContainer"]:first-child button[kind="secondary"] {
+                background-color: #e9f0f9;
+                font-weight: 600;
+            }
+            .st-key-sidebar_navigation [class*="st-key-sidebar_children_"] {
+                padding-inline-start: var(--navigation-indent);
+            }
+            .st-key-sidebar_navigation [class*="st-key-sidebar_children_"] > :not(:last-child),
+            .st-key-sidebar_navigation [class*="st-key-sidebar_children_"] [data-testid="stButton"] {
+                position: relative;
+            }
+            /* La guía continúa entre filas y el codo termina a media altura del botón. */
+            .st-key-sidebar_navigation [class*="st-key-sidebar_children_"] > :not(:last-child)::before,
+            .st-key-sidebar_navigation [class*="st-key-sidebar_children_"] [data-testid="stButton"]::before {
+                content: "";
+                position: absolute;
+                inset-block-start: 0;
+                inset-inline-start: calc(var(--navigation-indent) / -2);
+                border-inline-start: 1px solid var(--navigation-guide);
+                pointer-events: none;
+            }
+            .st-key-sidebar_navigation [class*="st-key-sidebar_children_"] > :not(:last-child)::before {
+                inset-block-end: 0;
+            }
+            .st-key-sidebar_navigation [class*="st-key-sidebar_children_"] [data-testid="stButton"]::before {
+                height: 50%;
+                width: calc(var(--navigation-indent) / 2);
+                border-block-end: 1px solid var(--navigation-guide);
+            }
+            [data-testid="stSidebar"] .st-key-sidebar_navigation [class*="st-key-sidebar_toggle_"] button {
+                position: relative;
+                padding-inline-end: 1.25rem;
+            }
+            .st-key-sidebar_navigation [class*="st-key-sidebar_toggle_"] button::after {
+                content: "";
+                position: absolute;
+                inset-inline-end: 0.7rem;
+                inset-block-start: 50%;
+                width: 0.4rem;
+                height: 0.4rem;
+                border-block-start: 1.5px solid #406184;
+                border-inline-end: 1.5px solid #406184;
+                transform: translateY(-50%) rotate(45deg);
+                pointer-events: none;
+            }
+            .st-key-sidebar_navigation [class*="st-key-sidebar_toggle_open_"] button::after {
+                transform: translateY(-70%) rotate(135deg);
+            }
+            [data-testid="stSidebar"] .st-key-sidebar_navigation
+                [class*="st-key-sidebar_toggle_"][class*="_active_"] button {
+                background-color: #dbe8f7;
+                font-weight: 600;
+            }
             section[data-testid="stSidebar"] div[data-testid="stPopover"] button {
                 background-color: #ffffff;
                 border: 1px solid rgba(0,0,0,0.15);
@@ -515,40 +638,40 @@ def main():
 
         st.markdown("<hr style='margin: 14px 0;'>", unsafe_allow_html=True)
 
-        # --- ÁRBOL DE NAVEGACIÓN (accordion: sólo el camino activo se abre por defecto) ---
+        # --- Árbol de navegación ---
         if "nav_open_sections" not in st.session_state:
             st.session_state.nav_open_sections = set()
         opened = st.session_state.nav_open_sections
+        current_version = get_current_version()
+        location = (current_slug, current_version)
+        is_active_etl = active_category == ADMINISTRACION and any(
+            page["title"] == active_title for page in ADMIN_ETL_GROUP["pages"]
+        )
 
-        if "nav_sections_seeded" not in st.session_state:
-            st.session_state.nav_sections_seeded = True
-            if active_category in INDICATOR_TARGET_CATEGORIES:
+        if st.session_state.get("nav_location") != location:
+            st.session_state.nav_location = location
+            if active_indicator:
                 for version in VERSION_GROUPS:
-                    if version_permission_key(version) == get_current_version():
+                    if version_permission_key(version) == current_version:
                         opened.add(f"version::{version}")
                         opened.add(f"indicator::{version}::{active_category}")
             elif active_category == INDICE_PERMANENCIA:
                 opened.add("permanencia")
             elif active_category == ADMINISTRACION:
                 opened.add("admin")
-                if active_title in {p["title"] for p in ADMIN_ETL_GROUP["pages"]}:
+                if is_active_etl:
                     opened.add("admin_etl_group")
 
-        def _nav_container(indent):
-            if not indent:
-                return st.container()
-            _, col = st.columns([indent, 6])
-            return col
-
-        def _render_toggle(title, icon, indent, section_id):
+        def _render_toggle(title, icon, section_id, *, active=False):
             is_open = section_id in opened
-            chevron = "▾" if is_open else "▸"
-            with _nav_container(indent):
+            state = "open" if is_open else "closed"
+            emphasis = "active" if active else "normal"
+            with st.container(key=f"sidebar_toggle_{state}_{emphasis}_{section_id}", gap=None):
                 clicked = st.button(
-                    f"{title}  {chevron}",
+                    title,
                     key=f"toggle_{section_id}",
                     icon=f":material/{icon}:",
-                    use_container_width=True,
+                    width="stretch",
                 )
             if clicked:
                 if is_open:
@@ -558,27 +681,45 @@ def main():
                 st.rerun()
             return is_open
 
-        def _render_leaf(target_page, title, icon, indent, key, active=False):
-            with _nav_container(indent):
-                clicked = st.button(
-                    title,
-                    key=key,
-                    icon=f":material/{icon}:",
-                    use_container_width=True,
-                    type="primary" if active else "secondary",
-                )
-            if clicked and target_page is not None:
+        def _render_leaf(target_page, title, icon, key, *, active=False, version=None):
+            clicked = st.button(
+                title,
+                key=key,
+                icon=f":material/{icon}:",
+                width="stretch",
+                type="primary" if active else "secondary",
+            )
+            if clicked:
+                if target_page is None:
+                    st.error(f"No se encontró la página «{title}».")
+                    return
+                if version is not None:
+                    set_current_version(version)
                 st.switch_page(target_page)
 
-        user_perms = set(st.session_state.get("permisos") or [])
-
-        def has_indicator_permission(version, indicator):
-            if st.session_state.rol != 'LEITURA':
-                return True
-            return (
-                version_permission_key(version) in user_perms
-                or permission_key(version, indicator) in user_perms
-            )
+        def _render_indicator_pages(indicator, pages, version, active_version):
+            version_key = version_permission_key(version)
+            for page_config in pages:
+                if not has_page_permission(version, page_config):
+                    continue
+                title = page_config["title"]
+                slug = page_config["slug"]
+                children = [
+                    child for child in page_config.get("children", ())
+                    if has_page_permission(version, child)
+                ]
+                branch_key = f"sidebar_page_branch_{version_key}_{slug}" if children else None
+                with st.container(key=branch_key, gap=None):
+                    _render_leaf(
+                        ALL_PAGES.get(page_key(indicator["target_category"], title)),
+                        title, page_config.get("icon", PAGE_ICON_DEFAULT),
+                        f"leaf_{version}_{indicator['name']}_{title}",
+                        active=active_version and current_slug == slug,
+                        version=version_key,
+                    )
+                    if children:
+                        with st.container(key=f"sidebar_children_{version_key}_{slug}", gap=None):
+                            _render_indicator_pages(indicator, children, version, active_version)
 
         def has_category_permission(category):
             if st.session_state.rol != 'LEITURA' or category == MI_CUENTA:
@@ -587,91 +728,86 @@ def main():
                 return INDICE_PERMANENCIA_PERMISSION in user_perms
             return False
 
-        _render_leaf(p_home, "Inicio", "home", 0, "nav_home", active=(current_slug == "inicio"))
+        with st.container(key="sidebar_navigation", gap=None):
+            _render_leaf(p_home, "Inicio", "home", "nav_home", active=(current_slug == "inicio"))
 
-        for version in VERSION_GROUPS:
-            visible_indicators = [
-                indicator for indicator in INDICADORES_VERSION
-                if has_indicator_permission(version, indicator)
-            ]
-            if not visible_indicators:
-                continue
+            for version in VERSION_GROUPS:
+                version_key = version_permission_key(version)
+                visible_indicators = [
+                    indicator for indicator in indicadores_para_version(version)
+                    if has_indicator_permission(version, indicator)
+                ]
+                if not visible_indicators:
+                    continue
 
-            version_open = _render_toggle(version, CATEGORY_ICONS.get(version, "dataset"), 0, f"version::{version}")
-            if version_open:
-                for indicator in visible_indicators:
-                    ind_section = f"indicator::{version}::{indicator['name']}"
-                    ind_open = _render_toggle(indicator["name"], indicator.get("icon", "folder"), 1, ind_section)
-                    if ind_open:
-                        for page_config in indicator["pages"]:
-                            lookup_key = page_key(indicator["target_category"], page_config["title"])
-                            target_page = ALL_PAGES.get(lookup_key)
-                            is_active = (
-                                current_slug == page_config["slug"]
-                                and get_current_version() == version_permission_key(version)
-                            )
-                            btn_key = f"leaf_{version}_{indicator['name']}_{page_config['title']}"
-                            with _nav_container(2):
-                                clicked = st.button(
-                                    page_config["title"],
-                                    key=btn_key,
-                                    icon=f":material/{page_config.get('icon', PAGE_ICON_DEFAULT)}:",
-                                    use_container_width=True,
-                                    type="primary" if is_active else "secondary",
+                active_version = active_indicator is not None and current_version == version_key
+                with st.container(gap=None):
+                    version_open = _render_toggle(
+                        version, CATEGORY_ICONS.get(version, "dataset"), f"version::{version}",
+                        active=active_version,
+                    )
+                    if not version_open:
+                        continue
+                    with st.container(key=f"sidebar_children_{version_key}", gap=None):
+                        for indicator in visible_indicators:
+                            ind_section = f"indicator::{version}::{indicator['name']}"
+                            with st.container(gap=None):
+                                ind_open = _render_toggle(
+                                    indicator["name"], indicator.get("icon", "folder"), ind_section,
+                                    active=active_version and active_category == indicator["target_category"],
                                 )
-                            if clicked:
-                                if target_page is not None:
-                                    set_current_version(version_permission_key(version))
-                                    st.switch_page(target_page)
-                                else:
-                                    st.error(f"Página no encontrada: {lookup_key}")
+                                if not ind_open:
+                                    continue
+                                with st.container(key=f"sidebar_children_{ind_section}", gap=None):
+                                    _render_indicator_pages(indicator, indicator["pages"], version, active_version)
 
-        if has_category_permission(INDICE_PERMANENCIA):
-            perm_open = _render_toggle(
-                INDICE_PERMANENCIA, CATEGORY_ICONS.get(INDICE_PERMANENCIA, "timeline"), 0, "permanencia"
-            )
-            if perm_open:
-                for page_config in PERMANENCIA_PAGES:
-                    lookup_key = page_key(INDICE_PERMANENCIA, page_config["title"])
-                    _render_leaf(
-                        ALL_PAGES.get(lookup_key),
-                        page_config["title"],
-                        page_config.get("icon", PAGE_ICON_DEFAULT),
-                        1,
-                        f"leaf_perm_{page_config['title']}",
-                        active=(current_slug == page_config["slug"]),
+            if has_category_permission(INDICE_PERMANENCIA):
+                with st.container(gap=None):
+                    perm_open = _render_toggle(
+                        INDICE_PERMANENCIA, CATEGORY_ICONS.get(INDICE_PERMANENCIA, "timeline"), "permanencia",
+                        active=active_category == INDICE_PERMANENCIA,
                     )
+                    if perm_open:
+                        with st.container(key="sidebar_children_permanencia", gap=None):
+                            for page_config in PERMANENCIA_PAGES:
+                                lookup_key = page_key(INDICE_PERMANENCIA, page_config["title"])
+                                _render_leaf(
+                                    ALL_PAGES.get(lookup_key), page_config["title"],
+                                    page_config.get("icon", PAGE_ICON_DEFAULT), f"leaf_perm_{page_config['title']}",
+                                    active=(current_slug == page_config["slug"]),
+                                )
 
-        if st.session_state.rol == 'ADMIN':
-            admin_open = _render_toggle(
-                ADMINISTRACION, CATEGORY_ICONS.get(ADMINISTRACION, "admin_panel_settings"), 0, "admin"
-            )
-            if admin_open:
-                for page_config in ADMIN_PAGES:
-                    lookup_key = page_key(ADMINISTRACION, page_config["title"])
-                    _render_leaf(
-                        ALL_PAGES.get(lookup_key),
-                        page_config["title"],
-                        page_config.get("icon", PAGE_ICON_DEFAULT),
-                        1,
-                        f"leaf_admin_{page_config['title']}",
-                        active=(current_slug == page_config["slug"]),
+            if st.session_state.rol == 'ADMIN':
+                with st.container(gap=None):
+                    admin_open = _render_toggle(
+                        ADMINISTRACION, CATEGORY_ICONS.get(ADMINISTRACION, "admin_panel_settings"), "admin",
+                        active=active_category == ADMINISTRACION,
                     )
+                    if admin_open:
+                        with st.container(key="sidebar_children_admin", gap=None):
+                            for page_config in ADMIN_PAGES:
+                                lookup_key = page_key(ADMINISTRACION, page_config["title"])
+                                _render_leaf(
+                                    ALL_PAGES.get(lookup_key), page_config["title"],
+                                    page_config.get("icon", PAGE_ICON_DEFAULT), f"leaf_admin_{page_config['title']}",
+                                    active=(current_slug == page_config["slug"]),
+                                )
 
-                etl_group_open = _render_toggle(
-                    ADMIN_ETL_GROUP["title"], ADMIN_ETL_GROUP.get("icon", "folder"), 1, "admin_etl_group"
-                )
-                if etl_group_open:
-                    for page_config in ADMIN_ETL_GROUP["pages"]:
-                        lookup_key = page_key(ADMINISTRACION, page_config["title"])
-                        _render_leaf(
-                            ALL_PAGES.get(lookup_key),
-                            page_config["title"],
-                            page_config.get("icon", PAGE_ICON_DEFAULT),
-                            2,
-                            f"leaf_admin_etl_{page_config['title']}",
-                            active=(current_slug == page_config["slug"]),
-                        )
+                            with st.container(gap=None):
+                                etl_group_open = _render_toggle(
+                                    ADMIN_ETL_GROUP["title"], ADMIN_ETL_GROUP.get("icon", "folder"), "admin_etl_group",
+                                    active=is_active_etl,
+                                )
+                                if etl_group_open:
+                                    with st.container(key="sidebar_children_admin_etl", gap=None):
+                                        for page_config in ADMIN_ETL_GROUP["pages"]:
+                                            lookup_key = page_key(ADMINISTRACION, page_config["title"])
+                                            _render_leaf(
+                                                ALL_PAGES.get(lookup_key), page_config["title"],
+                                                page_config.get("icon", PAGE_ICON_DEFAULT),
+                                                f"leaf_admin_etl_{page_config['title']}",
+                                                active=(current_slug == page_config["slug"]),
+                                            )
 
     # Execução da Página (st.navigation)
     pg.run()
@@ -680,6 +816,9 @@ def main():
     # RODAPÉ
     # -------------------------------
     st.markdown("---")
+    if active_indicator and active_indicator.get("fuente"):
+        st.caption(f"Datos académicos internos de la institución | Fuente: {active_indicator['fuente']}")
+        return
 
     # Obtener fecha de última actualización
     try:

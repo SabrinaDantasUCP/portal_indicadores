@@ -4,7 +4,7 @@ from utils import db_pia
 from utils.ui import render_info_header
 from utils.system_logging import log_exception
 from utils.menu_config import (
-    INDICADORES_VERSION,
+    indicadores_para_version,
     INDICE_PERMANENCIA,
     INDICE_PERMANENCIA_PERMISSION,
     VERSION_GROUPS,
@@ -25,11 +25,12 @@ def render_permission_inputs(prefix, current_perms=None):
         "Configure qué versiones e indicadores puede visualizar este usuario.",
     )
     for version in VERSION_GROUPS:
+        indicadores = indicadores_para_version(version)
         version_permission = version_permission_key(version)
         has_all_version = version_permission in current_perms
         has_any_indicator = any(
             permission_key(version, indicator) in current_perms
-            for indicator in INDICADORES_VERSION
+            for indicator in indicadores
         )
 
         with st.container(border=True):
@@ -60,7 +61,7 @@ def render_permission_inputs(prefix, current_perms=None):
 
             st.caption("Seleccione los indicadores visibles")
             indicator_cols = st.columns(2)
-            for idx, indicator in enumerate(INDICADORES_VERSION):
+            for idx, indicator in enumerate(indicadores):
                 indicator_name = indicator["name"]
                 default_value = (
                     permission_key(version, indicator) in current_perms
