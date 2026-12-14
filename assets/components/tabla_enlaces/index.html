@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tabla de resultados</title>
+<style>
+  body { margin: 0; color: #1e293b; font: 14px/1.4 "Source Sans Pro", system-ui, sans-serif; }
+  .tabla { max-height: 24rem; overflow: auto; border: 1px solid #e2e8f0; border-radius: 8px; }
+  table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
+  th, td { padding: .25rem .5rem; white-space: nowrap; border-bottom: 1px solid #e2e8f0; }
+  td { background: #fff; }
+  th { position: sticky; top: 0; z-index: 2; background: #f5f7fa; text-align: left; }
+  th:first-child, td:first-child { position: sticky; left: 0; border-right: 1px solid #e2e8f0; }
+  td:first-child { z-index: 1; }
+  th:first-child { z-index: 3; }
+  tbody tr:last-child td { border-bottom: 0; }
+  th.numero, td.numero { text-align: right; font-variant-numeric: tabular-nums; }
+  th button {
+    background: none; border: 0; padding: 0; color: inherit;
+    font: inherit; font-weight: 600; text-align: inherit; cursor: pointer;
+  }
+  th button:focus-visible { outline: 2px solid #004080; outline-offset: 2px; }
+  th[aria-sort=ascending] button::after { content: " ↑"; }
+  th[aria-sort=descending] button::after { content: " ↓"; }
+</style>
+<style id="estilo-enlaces"></style>
+</head>
+<body>
+<div class="tabla" tabindex="0" role="region" aria-label="Resultados por sección y grupo">
+  <table aria-label="Resultados por sección y grupo"><thead></thead><tbody></tbody></table>
+</div>
+<script>
+  const tabla = document.querySelector(".tabla");
+  const encabezado = tabla.querySelector("thead");
+  const cuerpo = tabla.querySelector("tbody");
+  const comparador = new Intl.Collator("es-PY", { numeric: true, sensitivity: "base" });
+  const numero = new Intl.NumberFormat("es-PY", { maximumFractionDigits: 2 });
+  const decimal = new Intl.NumberFormat("es-PY", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const porcentaje = new Intl.NumberFormat("es-PY", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  let datos;
+  let campoOrden;
+  let ascendente = true;
+
+  function enviar(tipo, mensaje) {
+    window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:" + tipo, ...mensaje }, "*");
+  }
+
+  function texto(valor, formato) {
+    if (valor === null) return "—";
+    if (formato === "porcentaje") return porcentaje.format(valor) + " %";
+    if (formato === "decimal") return decimal.format(valor);
+    return typeof valor === "number" ? numero.format(valor) : String(valor);
+  }
+
+  function comparar(filaA, filaB) {
+    const a = filaA[campoOrden];
+    const b = filaB[campoOrden];
+    if (a === b) return 0;
+    if (a === null) return 1;
+    if (b === null) return -1;
+    const orden = typeof a === "number" && typeof b === "number" ? a - b : comparador.compare(a, b);
+    return ascendente ? orden : -orden;
+  }
+
+  function construirEnlace(celda, fila, valor) {
+    const boton = document.createElement("button");
+    boton.type = "button";
+    boton.className = "portal-enlace";
+    boton.setAttribute("aria-label", [valor, fila.Instancia, fila.Seccion, fila.Grupo].filter(Boolean).join(" · "));
+    const icono = document.createElement("span");
+    icono.className = "portal-enlace-icono";
+    icono.setAttribute("aria-hidden", "true");
+    icono.textContent = "▸";
+    const etiqueta = document.createElement("span");
+    etiqueta.className = "portal-enlace-texto";
+    etiqueta.textContent = valor;
+    boton.append(icono, etiqueta);
+    boton.addEventListener("click", () => enviar("setComponentValue", { value: fila[datos.id_fila], dataType: "json" }));
+    celda.append(boton);
+  }
+
+  function mostrarFilas() {
+    const filas = campoOrden ? [...datos.filas].sort(comparar) : datos.filas;
+    const contenido = document.createDocumentFragment();
+    for (const fila of filas) {
+      const renglon = document.createElement("tr");
+      for (const { campo, numerica } of datos.columnas) {
+        const celda = document.createElement("td");
+        if (numerica) celda.classList.add("numero");
+        const valor = fila[campo];
+        const etiqueta = texto(valor, datos.formatos[campo]);
+        if (campo === datos.columna_enlace && fila[datos.id_fila] !== null) {
+          construirEnlace(celda, fila, etiqueta);
+        } else {
+          celda.textContent = etiqueta;
+        }
+        renglon.append(celda);
+      }
+      contenido.append(renglon);
+    }
+    cuerpo.replaceChildren(contenido);
+  }
+
+  function mostrarEncabezado() {
+    const renglon = document.createElement("tr");
+    for (const { campo, titulo, numerica } of datos.columnas) {
+      const celda = document.createElement("th");
+      if (numerica) celda.classList.add("numero");
+      celda.scope = "col";
+      const boton = document.createElement("button");
+      boton.type = "button";
+      boton.textContent = titulo;
+      boton.addEventListener("click", () => {
+        ascendente = campoOrden === campo ? !ascendente : true;
+        campoOrden = campo;
+        for (const anterior of encabezado.querySelectorAll("[aria-sort]")) anterior.removeAttribute("aria-sort");
+        celda.setAttribute("aria-sort", ascendente ? "ascending" : "descending");
+        mostrarFilas();
+      });
+      if (campoOrden === campo) celda.setAttribute("aria-sort", ascendente ? "ascending" : "descending");
+      celda.append(boton);
+      renglon.append(celda);
+    }
+    encabezado.replaceChildren(renglon);
+  }
+
+  window.addEventListener("message", (evento) => {
+    if (evento.source !== window.parent || evento.data?.type !== "streamlit:render") return;
+    datos = evento.data.args;
+    tabla.setAttribute("aria-label", datos.etiqueta_tabla);
+    tabla.querySelector("table").setAttribute("aria-label", datos.etiqueta_tabla);
+    document.querySelector("#estilo-enlaces").textContent = datos.estilo;
+    mostrarEncabezado();
+    mostrarFilas();
+  });
+
+  new ResizeObserver(() => enviar("setFrameHeight", { height: Math.ceil(tabla.getBoundingClientRect().height) })).observe(tabla);
+  enviar("componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>

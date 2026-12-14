@@ -56,6 +56,44 @@ INDICADORES_VERSION = [
         ],
     },
     {
+        "name": "Análisis de Desempeño",
+        "permission": "analisis_desempeno",
+        "target_category": "Análisis de Desempeño",
+        "icon": "analytics",
+        "versions": (VERSION_1,),
+        "fuente": "ERP.TEST",
+        "pages": [
+            {
+                "title": "Resumen", "slug": "resultados_por_materia",
+                "module": "analisis_desempeno", "icon": "assessment",
+                "page_links": {"pagina_vinculada": "Asignatura"},
+            },
+            {
+                "title": "Asignatura", "slug": "desempeno_asignatura",
+                "module": "analisis_desempeno", "icon": "description",
+                "custom_render": "render_asignatura",
+                "page_links": {
+                    "pagina_vinculada": "Resumen",
+                    "pagina_detalle": "Detalle por sección y grupo",
+                },
+                "children": [
+                    {
+                        "title": "Detalle por sección y grupo", "slug": "desempeno_detalle_grupo",
+                        "module": "analisis_desempeno", "icon": "groups",
+                        "custom_render": "render_detalle_grupo", "requires_indicator": "listado_alumnos",
+                        "page_links": {"pagina_asignatura": "Asignatura", "pagina_estudiante": "Estudiante"},
+                    },
+                ],
+            },
+            {
+                "title": "Estudiante", "slug": "desempeno_estudiante",
+                "module": "analisis_desempeno", "icon": "person",
+                "custom_render": "render_estudiante", "requires_indicator": "listado_alumnos",
+                "page_links": {"pagina_grupo": "Detalle por sección y grupo"},
+            },
+        ],
+    },
+    {
         "name": "Tasa de Aprobación",
         "permission": "tasa_aprobacion",
         "target_category": "Tasa de Aprobación",
@@ -170,11 +208,18 @@ def version_permission_key(version):
     return VERSION_PERMISSIONS[version]
 
 
+def indicadores_para_version(version):
+    return [
+        indicator for indicator in INDICADORES_VERSION
+        if version in indicator.get("versions", VERSION_GROUPS)
+    ]
+
+
 def version_permission_options():
     return [
         permission_key(version, indicator)
         for version in VERSION_GROUPS
-        for indicator in INDICADORES_VERSION
+        for indicator in indicadores_para_version(version)
     ]
 
 
@@ -189,11 +234,17 @@ def page_key(category, page_title):
     return f"{category}:{page_title}"
 
 
+def _iter_pages(pages):
+    for page in pages:
+        yield page
+        yield from _iter_pages(page.get("children", ()))
+
+
 def iter_page_configs():
     for page_config in ACCOUNT_PAGES:
         yield MI_CUENTA, page_config
     for indicator in INDICADORES_VERSION:
-        for page_config in indicator["pages"]:
+        for page_config in _iter_pages(indicator["pages"]):
             yield indicator["target_category"], page_config
     for page_config in PERMANENCIA_PAGES:
         yield INDICE_PERMANENCIA, page_config
