@@ -126,6 +126,22 @@ def get_query(ano_loop):
         GROUP BY oferta_disciplina_id, usuarios_id
     ),
 
+    -- Respaldo de periodo_letivo para trabajos en materias sin exámenes (ej. Titulación)
+    max_pl_trabalho_mat AS (
+        SELECT md.oferta_disciplina_id, mc.usuarios_id,
+               MAX(md.periodo_letivo_id) AS periodo_letivo_id
+        FROM ucp.matricula_disciplina md
+        JOIN ucp.periodo_letivo pl_m ON pl_m.id = md.periodo_letivo_id
+        JOIN ucp.ano a_m ON a_m.id = pl_m.ano_id
+        JOIN ucp.matricula_curso mc ON mc.id = pl_m.matricula_curso_id
+        WHERE a_m.nome = {ano_loop}
+          AND md.status = 1
+          AND pl_m.status = 1
+          AND pl_m.config_filial_id IN (1, 3)
+          AND mc.status != 5
+        GROUP BY md.oferta_disciplina_id, mc.usuarios_id
+    ),
+
     coord_notas_aux AS (
         SELECT
             od.id AS oferta_disciplina_id,
@@ -210,7 +226,7 @@ def get_query(ano_loop):
 
         UNION ALL
 
-        -- PARTE 2: TRABALHOS
+        -- PARTE 2a: TRABALHOS (vinculados vía ex_tentativa)
         SELECT
             ta.id, ta.status,
             ano.nome,
@@ -240,6 +256,42 @@ def get_query(ano_loop):
         JOIN ucp.semestre       semestre ON semestre.id = pl.semestre_id
         JOIN ucp.config_filial  cf  ON cf.id  = u.config_filial_id
         WHERE ano.nome = {ano_loop}
+
+        UNION ALL
+
+        -- PARTE 2b: TRABALHOS SIN EXAMEN (respaldo vía matricula_disciplina, ej. Titulación)
+        SELECT
+            ta.id, ta.status,
+            ano.nome,
+            pa.descricao,
+            semestre.nome,
+            cf.nome,
+            d.id,
+            d.nome,
+            pl.id,
+            u.id,
+            999                              AS tipo_examen_id,
+            CONCAT('TRAB_', ta.ex_trabalhos_id) AS id_componente,
+            'Trabajo'                        AS tipo_examen,
+            ta.created_at                    AS fecha_evaluacion,
+            CAST(ta.nota AS DECIMAL(10,2))   AS puntos_logrados,
+            'novo'                           AS sistema
+        FROM melhor_trabalho ta
+        JOIN alumnos_cde        ac  ON ac.usuarios_id = ta.usuarios_id
+        JOIN ucp.usuarios       u   ON u.id  = ta.usuarios_id
+        JOIN ucp.oferta_disciplina od ON od.id = ta.oferta_disciplina_id
+        JOIN ucp.disciplinas    d   ON d.id  = od.disciplinas_id
+        JOIN max_pl_trabalho_mat mpl_mat ON mpl_mat.oferta_disciplina_id = od.id
+                                        AND mpl_mat.usuarios_id = u.id
+        LEFT JOIN max_pl_trabalho mpl ON mpl.oferta_disciplina_id = od.id
+                                     AND mpl.usuarios_id = u.id
+        JOIN ucp.periodo_letivo pl  ON pl.id = mpl_mat.periodo_letivo_id
+        JOIN ucp.ano            ano ON ano.id = pl.ano_id
+        JOIN ucp.periodo_anual  pa  ON pa.id  = pl.periodo_anual_id
+        JOIN ucp.semestre       semestre ON semestre.id = pl.semestre_id
+        JOIN ucp.config_filial  cf  ON cf.id  = u.config_filial_id
+        WHERE mpl.periodo_letivo_id IS NULL
+          AND ano.nome = {ano_loop}
 
         UNION ALL
 
@@ -487,6 +539,7 @@ def get_query(ano_loop):
     ) n_catraca ON n_catraca.usuarios_id = m.usuarios_id
     WHERE m.status != 5
       AND p.status = 1
+      AND p.config_filial_id IN (1, 3)
       AND (o.disciplinas_id IS NULL OR o.disciplinas_id != 216)
       AND a2.nome = {ano_loop}
     """
@@ -971,10 +1024,46 @@ def generar_alumnos_v1(df_consolidado, egresados_xlsx_path=None, fecha_envio_egr
                 'Año de Egreso': 'ano_egresso', 'Periodo de Egreso': 'periodo_egresso', 'Titulado': 'estado_titulacion',
                 'Fecha de titulación': 'fecha_titulacion', 'DETALLE': 'detalle'
             })
+
+            # Deduplicar egresados por usuarios_id en memoria (sin alterar el Excel fuente)
+            # Prioridad: match exacto (sin 'Match probable') -> Titulado SI -> egreso más reciente
+            df_egr['usuarios_id'] = pd.to_numeric(df_egr['usuarios_id'], errors='coerce')
+            df_egr_valido = df_egr.dropna(subset=['usuarios_id']).copy()
+            duplicados_egr = df_egr_valido[df_egr_valido.duplicated(subset=['usuarios_id'], keep=False)]
+            if not duplicados_egr.empty:
+                ids_dup_egr = sorted(duplicados_egr['usuarios_id'].astype(int).unique().tolist())
+                log.warning(
+                    "Egresados con usuarios_id duplicado (%d IDs): %s. "
+                    "Se conserva el registro más reciente (priorizando match exacto y titulado).",
+                    len(ids_dup_egr),
+                    ids_dup_egr,
+                )
+
+            df_egr_valido['_es_match_probable'] = (
+                df_egr_valido['detalle'].fillna('').astype(str).str.contains('Match probable', case=False, na=False)
+            )
+            df_egr_valido['_es_titulado'] = (
+                df_egr_valido['estado_titulacion'].fillna('').astype(str).str.strip().str.upper().eq('SI')
+            )
+            df_egr_valido['_ano_eg_num'] = pd.to_numeric(df_egr_valido['ano_egresso'], errors='coerce').fillna(-1)
+            df_egr_valido['_per_eg_num'] = pd.to_numeric(df_egr_valido['periodo_egresso'], errors='coerce').fillna(-1)
+            df_egr_valido['_fecha_tit_dt'] = pd.to_datetime(
+                df_egr_valido['fecha_titulacion'], dayfirst=True, errors='coerce'
+            )
+
+            df_egr_unico = (
+                df_egr_valido.sort_values(
+                    by=['_es_match_probable', '_es_titulado', '_ano_eg_num', '_per_eg_num', '_fecha_tit_dt'],
+                    ascending=[True, False, False, False, False],
+                    na_position='last',
+                )
+                .drop_duplicates(subset=['usuarios_id'], keep='first')
+            )
+
             df = pd.merge(
                 df,
-                df_egr[['usuarios_id', 'ano_egresso', 'periodo_egresso', 'periodo_egresso_format', 'estado_titulacion', 'fecha_titulacion', 'detalle']],
-                on='usuarios_id', how='left',
+                df_egr_unico[['usuarios_id', 'ano_egresso', 'periodo_egresso', 'periodo_egresso_format', 'estado_titulacion', 'fecha_titulacion', 'detalle']],
+                on='usuarios_id', how='left', validate='many_to_one',
             )
 
             df['fecha_titulacion'] = pd.to_datetime(df['fecha_titulacion'], dayfirst=True, errors='coerce')
