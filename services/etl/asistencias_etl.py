@@ -133,6 +133,7 @@ LEFT JOIN ucp.sala s           ON o.sala_id = s.id
 LEFT JOIN ucp.p_local p2       ON s.p_local_id = p2.id
 WHERE m.status = 1
   AND p.status = 1
+  AND p.config_filial_id IN (1, 3)
   AND o.status = 1
 """
 
@@ -324,10 +325,19 @@ def _aplicar_ajustes_pool_v2(pool_base, pares_activos=None):
                 + pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce").astype("Int64").astype(str)
             )
             sem_al = pd.to_numeric(pool_ajustado["semestre_alumno"], errors="coerce")
+            ano_eff = pd.to_numeric(pool_ajustado["ano"], errors="coerce")
+            per_eff_num = pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce")
             for p_orig, sem_celda, p_dest in CELDAS_AJUSTE_CONVALIDADOS:
                 m_celda = es_conv & (periodo_eff == p_orig) & (sem_al == sem_celda)
                 if m_celda.any():
+                    ano_dest, per_dest = p_dest.split(".")
                     periodo_eff = periodo_eff.mask(m_celda, p_dest)
+                    ano_eff = ano_eff.mask(m_celda, int(ano_dest))
+                    per_eff_num = per_eff_num.mask(m_celda, int(per_dest))
+
+            # Reflejar el periodo oficial desplazado en pool_ajustado (alineado con alumnos_etl.py)
+            pool_ajustado["ano"] = ano_eff
+            pool_ajustado["periodo_anual"] = per_eff_num
 
             claves_validas = set(pares_activos.keys())
             mantener = [
@@ -430,14 +440,61 @@ def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base, pares_activ
     ).clip(lower=0.0, upper=1.0).fillna(0.0)
 
     pool_ajustado = _aplicar_ajustes_pool_v2(pool_base, pares_activos=pares_activos)
-    mat_ajustado = (
-        pool_ajustado.groupby("oferta_disciplina_id")["usuarios_id"]
-        .nunique()
-        .reset_index(name="_matriculados_ajustado")
-    )
 
-    df_out = df_final.merge(mat_ajustado, on="oferta_disciplina_id", how="left")
-    df_out["_matriculados_ajustado"] = df_out["_matriculados_ajustado"].fillna(0).astype(int)
+    # Calcular matriculados por (oferta_disciplina_id, ano, periodo_anual) para no mezclar
+    # alumnos de distintos periodos que apuntan a la misma oferta_disciplina_id.
+    pool_tmp = pool_ajustado.copy()
+    pool_tmp["_ano_p"] = pd.to_numeric(pool_tmp["ano"], errors="coerce").fillna(0).astype(int)
+    pool_tmp["_per_p"] = pd.to_numeric(pool_tmp["periodo_anual"], errors="coerce").fillna(0).astype(int)
+    mat_por_of_per = (
+        pool_tmp.groupby(["oferta_disciplina_id", "_ano_p", "_per_p"], as_index=False)["usuarios_id"]
+        .nunique()
+        .rename(columns={"usuarios_id": "_mat_exacto"})
+    )
+    mapa_of_per = {
+        (int(of_id), int(an), int(pe)): int(cnt)
+        for of_id, an, pe, cnt in mat_por_of_per.itertuples(index=False, name=None)
+    }
+    # Periodo oficial dominante por oferta (cubre ofertas completas de convalidados desplazados)
+    dom_of = (
+        mat_por_of_per.sort_values("_mat_exacto", ascending=False)
+        .drop_duplicates("oferta_disciplina_id")
+    )
+    mapa_dom_of = {
+        int(of_id): (int(an), int(pe), int(cnt))
+        for of_id, an, pe, cnt in dom_of.itertuples(index=False, name=None)
+    }
+
+    df_out = df_final.copy()
+    anho_orig = pd.to_numeric(df_out["anho"], errors="coerce").fillna(0).astype(int).to_numpy()
+    per_orig = pd.to_numeric(df_out["periodo_anual"], errors="coerce").fillna(0).astype(int).to_numpy()
+    of_arr = pd.to_numeric(df_out["oferta_disciplina_id"], errors="coerce").fillna(0).astype(int).to_numpy()
+
+    nuevos_anho = anho_orig.copy()
+    nuevos_per = per_orig.copy()
+    nuevos_mat = np.zeros(len(df_out), dtype=int)
+    n_ofertas_desplazadas = 0
+
+    for idx_i, (of_id, an, pe) in enumerate(zip(of_arr, anho_orig, per_orig)):
+        cnt_mismo = mapa_of_per.get((int(of_id), int(an), int(pe)), 0)
+        if cnt_mismo > 0:
+            nuevos_mat[idx_i] = cnt_mismo
+        elif int(of_id) in mapa_dom_of:
+            an_dom, pe_dom, cnt_dom = mapa_dom_of[int(of_id)]
+            nuevos_anho[idx_i] = an_dom
+            nuevos_per[idx_i] = pe_dom
+            nuevos_mat[idx_i] = cnt_dom
+            n_ofertas_desplazadas += 1
+
+    if n_ofertas_desplazadas:
+        log.info(
+            "Asistencias V2: %d fila(s) alineadas al periodo oficial de convalidados (sin perder clases ni porcentajes).",
+            n_ofertas_desplazadas,
+        )
+
+    df_out["anho"] = nuevos_anho
+    df_out["periodo_anual"] = nuevos_per
+    df_out["_matriculados_ajustado"] = nuevos_mat
 
     cambia = df_out["_matriculados_ajustado"] != df_out["matriculados"]
     df_out["matriculados"] = df_out["_matriculados_ajustado"]
