@@ -813,6 +813,63 @@ def aplicar_correccion_periodo_convalidados(df):
     return df
 
 
+
+# Traslados sobre los periodos de Alumnos V2, después del corte de población.
+CELDAS_TRASLADO_ALUMNOS_V2 = [
+    ("2020.2", 7, "2021.1"),
+    ("2021.1", 8, "2021.2"),
+    ("2021.2", 9, "2022.1"),
+    ("2022.1", 10, "2022.2"),
+    ("2022.2", 11, "2023.1"),
+    ("2023.1", 12, "2023.2"),
+]
+
+
+def aplicar_traslados_periodo_v2(df):
+    """Traslada las filas de los convalidados y unifica su semestre en el periodo de destino."""
+    df = df.copy()
+    if df.empty:
+        return df
+
+    usuarios = pd.to_numeric(df["usuarios_id"], errors="coerce")
+    periodos_origen = (
+        pd.to_numeric(df["ano_periodo_letivo"], errors="coerce").astype("Int64").astype(str)
+        + "."
+        + pd.to_numeric(df["periodo_anual_periodo_letivo"], errors="coerce").astype("Int64").astype(str)
+    )
+    semestres_origen = pd.to_numeric(df["semestre_alumno"], errors="coerce")
+    convalidados = usuarios.isin(IDS_AJUSTE_PERIODO_CONVALIDADOS)
+    trasladados = []
+
+    # Las máscaras usan el estado de entrada para ejecutar los seis traslados simultáneamente.
+    for origen, semestre, destino in CELDAS_TRASLADO_ALUMNOS_V2:
+        mascara = convalidados & periodos_origen.eq(origen) & semestres_origen.eq(semestre)
+        if not mascara.any():
+            continue
+
+        alumnos = usuarios.loc[mascara].unique()
+        ano_destino, subperiodo_destino = destino.split(".")
+        df.loc[mascara, "ano_periodo_letivo"] = int(ano_destino)
+        df.loc[mascara, "periodo_anual_periodo_letivo"] = int(subperiodo_destino)
+        trasladados.append((alumnos, semestre, destino))
+        log.info(
+            "Alumnos V2: %s -> %s, semestre %s, %s alumnos y %s filas trasladadas.",
+            origen, destino, semestre, len(alumnos), int(mascara.sum()),
+        )
+
+    periodos_destino = (
+        pd.to_numeric(df["ano_periodo_letivo"], errors="coerce").astype("Int64").astype(str)
+        + "."
+        + pd.to_numeric(df["periodo_anual_periodo_letivo"], errors="coerce").astype("Int64").astype(str)
+    )
+    for alumnos, semestre, destino in trasladados:
+        # Un alumno que ya estaba en destino queda asignado una sola vez al semestre solicitado.
+        mascara = usuarios.isin(alumnos) & periodos_destino.eq(destino)
+        df.loc[mascara, "semestre_alumno"] = semestre
+
+    return df
+
+
 def calcular_ciclo_academico(row):
     """Calcula la cohorte inicial y final basada en el ingreso."""
     try:
@@ -1164,5 +1221,6 @@ def generar_alumnos_v2(df_v1, ids_activos, pares_activos=None, correcciones=None
                 df_v2.loc[mask, campo] = valor
 
     df_v2 = aplicar_ajustes_direccion_v2(df_v2)
+    df_v2 = aplicar_traslados_periodo_v2(df_v2)
 
     return df_v2
