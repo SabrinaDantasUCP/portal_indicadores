@@ -27,7 +27,10 @@ from utils.ui import (
 )
 from utils.system_logging import log_exception
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-from services.data.asistencia import load_current_asistencia
+from services.data.asistencia import (
+    cargar_asistencia_alumnos_actual,
+    load_current_asistencia,
+)
 from services.calculations.panel_academico import (
     COL_ASIS_DISCIPLINA,
     COL_ASIS_DOCENTE,
@@ -42,6 +45,8 @@ from services.calculations.panel_academico import (
     build_asistencia_detail,
     calculate_asistencia_metrics,
     calculate_asistencia_monthly_summary,
+    construir_detalle_asistencia_alumnos,
+    preparar_fuente_asistencia_alumnos,
     prepare_asistencia_source,
 )
 
@@ -231,8 +236,44 @@ def render_calculation_guide():
         - Muestra el detalle por cada fecha registrada.
         - El porcentaje de presentes se calcula con `Presentes / Matriculados * 100`.
         - El porcentaje de ausentes se calcula con `Ausentes / Matriculados * 100`.
+
+        **Por Alumno**
+
+        - Detalla las presencias, ausencias y porcentaje individual de cada estudiante por asignatura, sección y tipo de clase.
+        - El porcentaje de presentes individual se calcula con `Presentes / Aulas * 100`.
+        - El porcentaje de ausentes individual se calcula como `100 - % Presentes`.
         """
     )
+
+
+def _aplicar_filtros_asistencia(
+    df_base,
+    anho_sel,
+    periodo_sel,
+    semestre_sel,
+    asignatura_sel,
+    docente_sel,
+    seccion_sel,
+    tipo_clase_sel,
+):
+    """Aplica los filtros activos de la cabecera sobre un DataFrame de asistencias."""
+    if df_base is None or df_base.empty:
+        return pd.DataFrame()
+    filtrado = df_base[
+        df_base[COL_ASIS_PERIODO].isin(anho_sel)
+        & df_base[COL_ASIS_SUBPERIODO].isin(periodo_sel)
+    ].copy()
+    criterios = [
+        (COL_ASIS_SEMESTRE_DISCIPLINA, semestre_sel),
+        (COL_ASIS_DISCIPLINA, asignatura_sel),
+        (COL_ASIS_DOCENTE, docente_sel),
+        (COL_ASIS_SECCION, seccion_sel),
+        (COL_ASIS_TIPO_CLASE, tipo_clase_sel),
+    ]
+    for columna, seleccion in criterios:
+        if seleccion:
+            filtrado = filtrado[filtrado[columna].isin(seleccion)]
+    return filtrado
 
 
 
@@ -356,26 +397,9 @@ def render():
     # ---------------------------------------------------------------------
     # Aplicar Filtros al Dataframe Principal
     # ---------------------------------------------------------------------
-    df_filtered = df.copy()
-
-    # Filtros Obligatorios ya chequeados arriba en la UI, pero aplicamos aqui
-    df_filtered = df_filtered[df_filtered[COL_ASIS_PERIODO].isin(anho_sel)]
-    df_filtered = df_filtered[df_filtered[COL_ASIS_SUBPERIODO].isin(periodo_sel)]
-
-    if semestre_sel:
-        df_filtered = df_filtered[df_filtered[COL_ASIS_SEMESTRE_DISCIPLINA].isin(semestre_sel)]
-
-    if asignatura_sel:
-        df_filtered = df_filtered[df_filtered[COL_ASIS_DISCIPLINA].isin(asignatura_sel)]
-
-    if docente_sel:
-        df_filtered = df_filtered[df_filtered[COL_ASIS_DOCENTE].isin(docente_sel)]
-
-    if seccion_sel:
-        df_filtered = df_filtered[df_filtered[COL_ASIS_SECCION].isin(seccion_sel)]
-
-    if tipo_clase_sel:
-        df_filtered = df_filtered[df_filtered[COL_ASIS_TIPO_CLASE].isin(tipo_clase_sel)]
+    df_filtered = _aplicar_filtros_asistencia(
+        df, anho_sel, periodo_sel, semestre_sel, asignatura_sel, docente_sel, seccion_sel, tipo_clase_sel
+    )
 
     # ---------------------------------------------------------------------
     # Exualización de Resultados
@@ -401,7 +425,7 @@ def render():
     # ---------------------------------------------------------------------
     # TABS
     # ---------------------------------------------------------------------
-    # Título y filtros de los reportes (los usan las tres vistas).
+    # Título y filtros de los reportes (los usan las cuatro vistas).
     periodos_titulo = " / ".join(
         f"{anho}.{periodo}" for anho in sorted(anho_sel) for periodo in sorted(periodo_sel)
     )
@@ -415,7 +439,7 @@ def render():
         ("Tipo de Clase", format_filter_values(tipo_clase_sel)),
     ]
 
-    vista = selector_vista(["Resumen", "Detalle", "Por Fecha"], "vista_asistencias")
+    vista = selector_vista(["Resumen", "Detalle", "Por Fecha", "Por Alumno"], "vista_asistencias")
 
     # --- TAB 1: RESUMEN ---
     if vista == "Resumen":
@@ -611,6 +635,151 @@ def render():
         )
         with c_xls3:
             st.download_button("Descargar Datos (Excel)", data=excel_bytes_3, file_name=f"Asistencia_Por_Fecha.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", icon=":material/download:", width="stretch", key="btn_xls_asist_3", on_click=db_pia.log_export_callback, args=("Asistencia - Por Fecha", "Excel"))
+
+        render_calculation_guide()
+
+    # --- TAB 4: POR ALUMNO ---
+    if vista == "Por Alumno":
+        render_titulo_seccion(
+            "Detalle de asistencia por alumno",
+            "Presencias, ausencias y porcentaje individual de asistencia por estudiante y asignatura.",
+        )
+
+        df_alumnos_asis = cargar_asistencia_alumnos_actual()
+        if df_alumnos_asis.empty:
+            st.info(
+                "El detalle de asistencia por alumno aún no está generado para esta versión de datos. "
+                "Ejecute el ETL de Asistencias desde Configuración ETL para generarlo."
+            )
+            render_calculation_guide()
+            return
+
+        df_alumnos_prep, faltantes_al = preparar_fuente_asistencia_alumnos(df_alumnos_asis)
+        if faltantes_al:
+            st.error(f"Faltan columnas requeridas en el archivo por alumno: {', '.join(faltantes_al)}")
+            return
+
+        df_al_filtrado = _aplicar_filtros_asistencia(
+            df_alumnos_prep,
+            anho_sel,
+            periodo_sel,
+            semestre_sel,
+            asignatura_sel,
+            docente_sel,
+            seccion_sel,
+            tipo_clase_sel,
+        )
+        if df_al_filtrado.empty:
+            st.info("No se encontraron registros por alumno con los filtros seleccionados.")
+            render_calculation_guide()
+            return
+
+        col_busq, col_resumen = st.columns([2, 2], vertical_alignment="bottom")
+        busqueda_alumno = col_busq.text_input(
+            "Buscar alumno",
+            placeholder="Nombre o número de matrícula",
+            key="asistencias_busqueda_alumno",
+        ).strip()
+
+        df_por_alumno = construir_detalle_asistencia_alumnos(df_al_filtrado, busqueda_alumno=busqueda_alumno)
+        alumnos_unicos = (
+            (
+                df_por_alumno["Nombre y Apellido"].astype(str)
+                + "|"
+                + df_por_alumno["Número de Matrícula"].astype(str)
+            ).nunique()
+            if not df_por_alumno.empty
+            else 0
+        )
+        col_resumen.caption(
+            f"{formatear_entero(len(df_por_alumno))} registro(s) · {formatear_entero(alumnos_unicos)} alumno(s) único(s)"
+        )
+
+        if df_por_alumno.empty:
+            st.info("No se encontraron alumnos con la búsqueda ingresada.")
+            render_calculation_guide()
+            return
+
+        st.dataframe(
+            df_por_alumno.style.format(
+                {
+                    "Semestre": "{:.0f}º",
+                    "Aulas": "{:.0f}",
+                    "Presentes": "{:.0f}",
+                    "Ausentes": "{:.0f}",
+                    "% Presentes": "{:.2f}%",
+                    "% Ausentes": "{:.2f}%",
+                },
+                na_rep="0",
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.divider()
+        c_pdf4, c_xls4 = st.columns(2, gap="medium")
+
+        filtros_alumno = list(filtros_aplicados)
+        if busqueda_alumno:
+            filtros_alumno.append(("Búsqueda alumno", busqueda_alumno))
+
+        if len(df_por_alumno) > 3000:
+            with c_pdf4:
+                st.info(
+                    "Filtre por asignatura, sección o alumno (máx. 3.000 filas) para habilitar "
+                    "la exportación a PDF; la descarga en Excel incluye todos los registros."
+                )
+        else:
+            df_pdf_alumno = df_por_alumno.copy()
+            df_pdf_alumno["Semestre"] = df_pdf_alumno["Semestre"].apply(lambda x: f"{int(x)}º")
+            for col_num in ["Aulas", "Presentes", "Ausentes"]:
+                df_pdf_alumno[col_num] = df_pdf_alumno[col_num].apply(lambda x: str(int(round(x))))
+            df_pdf_alumno["% Presentes"] = df_pdf_alumno["% Presentes"].apply(lambda x: f"{x:.2f}%")
+            df_pdf_alumno["% Ausentes"] = df_pdf_alumno["% Ausentes"].apply(lambda x: f"{x:.2f}%")
+
+            col_widths_alumno = [
+                1.8 * cm,  # Número de Matrícula
+                4.0 * cm,  # Nombre y Apellido
+                1.3 * cm,  # Semestre
+                3.6 * cm,  # Asignatura
+                2.1 * cm,  # Sección
+                3.7 * cm,  # Docente
+                1.9 * cm,  # Tipo de Clase
+                1.2 * cm,  # Aulas
+                1.5 * cm,  # Presentes
+                1.5 * cm,  # Ausentes
+                1.8 * cm,  # % Presentes
+                1.8 * cm,  # % Ausentes
+            ]
+            titulo_alumno = f"Asistencia por Alumno {periodos_titulo}"
+            _pdf_bajo_demanda(
+                c_pdf4,
+                "asist_pdf_alumno",
+                df_pdf_alumno,
+                titulo_alumno,
+                col_widths_alumno,
+                filtros_alumno,
+                "Asistencia_Por_Alumno.pdf",
+                ("Asistencia - Por Alumno", "PDF"),
+            )
+
+        excel_bytes_4 = generate_excel_bytes(
+            df_por_alumno,
+            sheet_name="Por Alumno",
+            filtros_aplicados=filtros_alumno,
+        )
+        with c_xls4:
+            st.download_button(
+                "Descargar Datos (Excel)",
+                data=excel_bytes_4,
+                file_name="Asistencia_Por_Alumno.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                icon=":material/download:",
+                width="stretch",
+                key="btn_xls_asist_4",
+                on_click=db_pia.log_export_callback,
+                args=("Asistencia - Por Alumno", "Excel"),
+            )
 
         render_calculation_guide()
 

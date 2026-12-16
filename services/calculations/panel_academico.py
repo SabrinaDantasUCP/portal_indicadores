@@ -27,6 +27,10 @@ COL_ASIS_TIPO_CLASE = "tipo_clase"
 COL_ASIS_FECHA = "fecha"
 COL_ASIS_MES = "mes_nombre"
 COL_ASIS_MES_NUM = "mes_num"
+COL_ASIS_AL_ID = "usuarios_id"
+COL_ASIS_AL_CATRACA = "numero_catraca"
+COL_ASIS_AL_NOMBRE = "alumno"
+COL_ASIS_AL_AULAS = "aulas"
 
 MESES_ES = {
     1: "Enero",
@@ -180,6 +184,28 @@ def build_panel_alumnos_detail(df):
     return detail.sort_values(["Asignatura", "Sección", "Nombre y Apellido"]), []
 
 
+def _normalizar_texto(serie):
+    """Normaliza una serie de texto a minúsculas sin acentos para filtros y comparaciones."""
+    return (
+        serie.fillna("")
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .str.normalize("NFKD")
+        .str.encode("ascii", errors="ignore")
+        .str.decode("ascii")
+    )
+
+
+def _filtrar_practicas_historicas(df):
+    """Excluye registros marcados como 'Práctica' previos a 2025.2 (inicio de Biometría)."""
+    tipo_clase_norm = _normalizar_texto(df[COL_ASIS_TIPO_CLASE])
+    antes_biometria = (df[COL_ASIS_PERIODO] < 2025) | (
+        (df[COL_ASIS_PERIODO] == 2025) & (df[COL_ASIS_SUBPERIODO] < 2)
+    )
+    return df[~(antes_biometria & tipo_clase_norm.eq("practica"))].copy()
+
+
 def prepare_asistencia_source(df):
     required_cols = [
         COL_ASIS_PERIODO,
@@ -207,31 +233,17 @@ def prepare_asistencia_source(df):
     prepared[COL_ASIS_SEMESTRE_DISCIPLINA] = (
         pd.to_numeric(prepared[COL_ASIS_SEMESTRE_DISCIPLINA], errors="coerce").fillna(0).astype(int)
     )
-    tipo_clase_norm = (
-        prepared[COL_ASIS_TIPO_CLASE]
-        .astype(str)
-        .str.strip()
-        .str.lower()
-        .str.normalize("NFKD")
-        .str.encode("ascii", errors="ignore")
-        .str.decode("ascii")
-    )
-    before_practica_period = (prepared[COL_ASIS_PERIODO] < 2025) | (
-        (prepared[COL_ASIS_PERIODO] == 2025) & (prepared[COL_ASIS_SUBPERIODO] < 2)
-    )
-    prepared = prepared[~(before_practica_period & tipo_clase_norm.eq("practica"))].copy()
+    prepared = _filtrar_practicas_historicas(prepared)
+    # Validación flexible de fecha: conserva cierres de semestre (ej. julio en 1er periodo)
+    # y ofertas trasladadas de periodo (±1 año), descartando únicamente fechas nulas o erróneas.
     prepared[COL_ASIS_FECHA] = pd.to_datetime(prepared[COL_ASIS_FECHA], dayfirst=True, errors="coerce")
-    valid_period_year = prepared[COL_ASIS_FECHA].dt.year.eq(prepared[COL_ASIS_PERIODO])
-    prepared = prepared[valid_period_year].copy()
+    prepared = prepared[prepared[COL_ASIS_FECHA].notna()].copy()
+    diferencia_anho = prepared[COL_ASIS_PERIODO] - prepared[COL_ASIS_FECHA].dt.year
+    prepared = prepared[diferencia_anho.between(-1, 1)].copy()
     for col in [COL_ASIS_MATRICULADOS, COL_ASIS_PRESENTES, COL_ASIS_AUSENTES]:
         prepared[col] = pd.to_numeric(prepared[col], errors="coerce").fillna(0)
     prepared[COL_ASIS_MES] = prepared[COL_ASIS_FECHA].dt.month.map(MESES_ES)
     prepared[COL_ASIS_MES_NUM] = prepared[COL_ASIS_FECHA].dt.month
-    valid_subperiod_month = (
-        ((prepared[COL_ASIS_SUBPERIODO] == 1) & prepared[COL_ASIS_MES_NUM].between(1, 6))
-        | ((prepared[COL_ASIS_SUBPERIODO] == 2) & prepared[COL_ASIS_MES_NUM].between(7, 12))
-    )
-    prepared = prepared[valid_subperiod_month].copy()
     return prepared, []
 
 
@@ -374,3 +386,133 @@ def build_asistencia_by_date(df):
         "% Ausentes",
     ]
     return detail[cols_order].fillna(0)
+
+
+COLUMNAS_DETALLE_ASISTENCIA_ALUMNOS = [
+    "Número de Matrícula",
+    "Nombre y Apellido",
+    "Semestre",
+    "Asignatura",
+    "Sección",
+    "Docente",
+    "Tipo de Clase",
+    "Aulas",
+    "Presentes",
+    "Ausentes",
+    "% Presentes",
+    "% Ausentes",
+]
+
+
+def preparar_fuente_asistencia_alumnos(df):
+    """Valida y normaliza tipos de la fuente de asistencia individual por alumno."""
+    columnas_requeridas = [
+        COL_ASIS_PERIODO,
+        COL_ASIS_SUBPERIODO,
+        COL_ASIS_SEMESTRE_DISCIPLINA,
+        COL_ASIS_DISCIPLINA,
+        COL_ASIS_SECCION,
+        COL_ASIS_DOCENTE,
+        COL_ASIS_TIPO_CLASE,
+        COL_ASIS_AL_ID,
+        COL_ASIS_AL_CATRACA,
+        COL_ASIS_AL_NOMBRE,
+        COL_ASIS_AL_AULAS,
+        COL_ASIS_PRESENTES,
+        COL_ASIS_AUSENTES,
+        COL_ASIS_PORC_PRESENCIA,
+    ]
+    faltantes = [col for col in columnas_requeridas if col not in df.columns]
+    if faltantes:
+        return pd.DataFrame(), faltantes
+
+    preparado = df.copy()
+    preparado[COL_ASIS_PERIODO] = pd.to_numeric(preparado[COL_ASIS_PERIODO], errors="coerce").fillna(0).astype(int)
+    preparado[COL_ASIS_SUBPERIODO] = pd.to_numeric(preparado[COL_ASIS_SUBPERIODO], errors="coerce").fillna(0).astype(int)
+    preparado[COL_ASIS_SEMESTRE_DISCIPLINA] = (
+        pd.to_numeric(
+            preparado[COL_ASIS_SEMESTRE_DISCIPLINA].astype(str).str.extract(r"(\d+)")[0],
+            errors="coerce",
+        )
+        .fillna(0)
+        .astype(int)
+    )
+    for col in [COL_ASIS_AL_AULAS, COL_ASIS_PRESENTES, COL_ASIS_AUSENTES, COL_ASIS_PORC_PRESENCIA]:
+        preparado[col] = pd.to_numeric(preparado[col], errors="coerce").fillna(0)
+    preparado = _filtrar_practicas_historicas(preparado)
+    return preparado, []
+
+
+def _formatear_matricula(valor):
+    """Convierte el número de catraca a entero limpio en texto, evitando sufijos '.0'."""
+    if pd.isna(valor):
+        return ""
+    num = pd.to_numeric(valor, errors="coerce")
+    if pd.isna(num):
+        return str(valor).strip()
+    return str(int(num))
+
+
+def construir_detalle_asistencia_alumnos(df, busqueda_alumno=""):
+    """Agrupa la asistencia individual por alumno, asignatura, sección, docente y tipo
+    de clase, recalculando los porcentajes individuales sobre el total de aulas filtradas.
+    """
+    if df is None or df.empty:
+        return pd.DataFrame(columns=COLUMNAS_DETALLE_ASISTENCIA_ALUMNOS)
+
+    cols_agrupacion = [
+        COL_ASIS_AL_ID,
+        COL_ASIS_AL_CATRACA,
+        COL_ASIS_AL_NOMBRE,
+        COL_ASIS_SEMESTRE_DISCIPLINA,
+        COL_ASIS_DISCIPLINA,
+        COL_ASIS_SECCION,
+        COL_ASIS_DOCENTE,
+        COL_ASIS_TIPO_CLASE,
+    ]
+    resumen = (
+        df.groupby(cols_agrupacion, dropna=False)
+        .agg(
+            Aulas=(COL_ASIS_AL_AULAS, "sum"),
+            Presentes=(COL_ASIS_PRESENTES, "sum"),
+            Ausentes=(COL_ASIS_AUSENTES, "sum"),
+        )
+        .reset_index()
+    )
+
+    resumen["Presentes"] = resumen[["Presentes", "Aulas"]].min(axis=1).clip(lower=0)
+    resumen["Ausentes"] = (resumen["Aulas"] - resumen["Presentes"]).clip(lower=0)
+    resumen["% Presentes"] = (
+        (resumen["Presentes"] / resumen["Aulas"] * 100)
+        .where(resumen["Aulas"] > 0, 0)
+        .clip(0, 100)
+    )
+    resumen["% Ausentes"] = (100 - resumen["% Presentes"]).where(resumen["Aulas"] > 0, 0)
+
+    resumen["Número de Matrícula"] = resumen[COL_ASIS_AL_CATRACA].apply(_formatear_matricula)
+    resumen["Nombre y Apellido"] = resumen[COL_ASIS_AL_NOMBRE].fillna("").astype(str).str.strip()
+
+    resumen = resumen.rename(
+        columns={
+            COL_ASIS_SEMESTRE_DISCIPLINA: "Semestre",
+            COL_ASIS_DISCIPLINA: "Asignatura",
+            COL_ASIS_SECCION: "Sección",
+            COL_ASIS_DOCENTE: "Docente",
+            COL_ASIS_TIPO_CLASE: "Tipo de Clase",
+        }
+    )
+
+    termino = _normalizar_texto(pd.Series([busqueda_alumno or ""])).iloc[0]
+    if termino:
+        coincide_nombre = _normalizar_texto(resumen["Nombre y Apellido"]).str.contains(termino, regex=False)
+        coincide_mat = _normalizar_texto(resumen["Número de Matrícula"]).str.contains(termino, regex=False)
+        resumen = resumen[coincide_nombre | coincide_mat].copy()
+
+    if resumen.empty:
+        return pd.DataFrame(columns=COLUMNAS_DETALLE_ASISTENCIA_ALUMNOS)
+
+    return (
+        resumen[COLUMNAS_DETALLE_ASISTENCIA_ALUMNOS]
+        .sort_values(["Asignatura", "Sección", "Nombre y Apellido", "Tipo de Clase"])
+        .reset_index(drop=True)
+    )
