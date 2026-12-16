@@ -27,6 +27,8 @@ log = get_logger()
 
 V1_CSV_REL = os.path.join("assets", "data", "v1", "asistencia_unificada_v1.csv")
 V2_CSV_REL = os.path.join("assets", "data", "v2", "asistencia_unificada_v2.csv")
+V1_ALUMNOS_CSV_REL = os.path.join("assets", "data", "v1", "asistencia_por_alumno_v1.csv")
+V2_ALUMNOS_CSV_REL = os.path.join("assets", "data", "v2", "asistencia_por_alumno_v2.csv")
 
 
 class SinDatosError(Exception):
@@ -104,7 +106,14 @@ def ejecutar_asistencias_etl(anos_syseduca: list, periodos_biometria: list, on_p
         _escribir_dataset(V1_CSV_REL, df_v1)
         filas_v1 = len(df_v1)
 
+        df_v1_alumnos = etl.generar_asistencia_por_alumno(
+            detalle_sys, df_crudo_bio, df_matriculados, ids_activos=None, df_unificado_ref=df_v1
+        )
+        _escribir_dataset(V1_ALUMNOS_CSV_REL, df_v1_alumnos)
+        filas_alumnos_v1 = len(df_v1_alumnos)
+
         filas_v2 = None
+        filas_alumnos_v2 = None
         ids_activos = cargar_ids_activos()
         if ids_activos:
             pares_activos = cargar_pares_activos()
@@ -113,6 +122,17 @@ def ejecutar_asistencias_etl(anos_syseduca: list, periodos_biometria: list, on_p
             df_v2 = etl.unificar_asistencias(df_v2_sys, df_v2_bio)
             _escribir_dataset(V2_CSV_REL, df_v2)
             filas_v2 = len(df_v2)
+
+            df_v2_alumnos = etl.generar_asistencia_por_alumno(
+                detalle_sys,
+                df_crudo_bio,
+                df_matriculados,
+                ids_activos=ids_activos,
+                pares_activos=pares_activos,
+                df_unificado_ref=df_v2,
+            )
+            _escribir_dataset(V2_ALUMNOS_CSV_REL, df_v2_alumnos)
+            filas_alumnos_v2 = len(df_v2_alumnos)
         else:
             log.warning(
                 "No hay ningún archivo de ids activos subido (pantalla admin 'Alumnos Activos'): "
@@ -130,6 +150,8 @@ def ejecutar_asistencias_etl(anos_syseduca: list, periodos_biometria: list, on_p
             "status": "OK",
             "filas_v1": filas_v1,
             "filas_v2": filas_v2,
+            "filas_alumnos_v1": filas_alumnos_v1,
+            "filas_alumnos_v2": filas_alumnos_v2,
             "anos_con_error": anos_con_error,
             "periodos_con_error": periodos_con_error,
             "mensaje_error": mensaje_error,

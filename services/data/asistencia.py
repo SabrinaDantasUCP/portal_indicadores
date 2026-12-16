@@ -7,7 +7,7 @@ from utils.data_loader import get_data_path
 from utils.system_logging import log_exception
 
 
-@st.cache_resource(max_entries=2)
+@st.cache_resource(max_entries=4)
 def _load_asistencia_raw(data_path, mtime):
     """Lee el parquet una vez y mantiene el DataFrame compartido en memoria.
 
@@ -33,3 +33,15 @@ def load_asistencia(data_path):
 
 def load_current_asistencia():
     return load_asistencia(get_data_path("asistencia"))
+
+
+def cargar_asistencia_alumnos(ruta_datos):
+    """Carga el parquet de detalle de asistencia por alumno si existe; si aún
+    no fue generado para esa versión, devuelve un DataFrame vacío sin error."""
+    if not ruta_datos or not os.path.exists(ruta_datos):
+        return pd.DataFrame()
+    return load_asistencia(ruta_datos)
+
+
+def cargar_asistencia_alumnos_actual():
+    return cargar_asistencia_alumnos(get_data_path("asistencia_alumnos"))

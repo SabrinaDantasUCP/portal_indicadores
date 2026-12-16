@@ -2,11 +2,13 @@ DATASETS = {
     "indicadores_v1": {
         "alumnos": "assets/data/v1/alumnos_v1.parquet",
         "asistencia": "assets/data/v1/asistencia_unificada_v1.parquet",
+        "asistencia_alumnos": "assets/data/v1/asistencia_por_alumno_v1.parquet",
         "encuestas_alumnos_al_docente_20261": "assets/data/v1/indicadores_encuestas_alumnos_al_docente_20261_v1.parquet",
     },
     "indicadores_v2": {
         "alumnos": "assets/data/v2/alumnos_v2.parquet",
         "asistencia": "assets/data/v2/asistencia_unificada_v2.parquet",
+        "asistencia_alumnos": "assets/data/v2/asistencia_por_alumno_v2.parquet",
         "encuestas_alumnos_al_docente_20261": "assets/data/v2/indicadores_encuestas_alumnos_al_docente_20261_v2.parquet",
     },
     "global": {

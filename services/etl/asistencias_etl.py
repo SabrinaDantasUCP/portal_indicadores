@@ -39,6 +39,7 @@ from sqlalchemy import create_engine
 
 from services.etl.alumnos_etl import (
     CELDAS_AJUSTE_CONVALIDADOS,
+    CELDAS_TRASLADO_ALUMNOS_V2,
     IDS_AJUSTE_PERIODO_CONVALIDADOS,
     MAPA_DISCIPLINAS,
 )
@@ -117,10 +118,13 @@ SELECT  m.oferta_disciplina_id,
         p2.nome AS local,
         m2.usuarios_id,
         m2.status AS status_matricula_curso,
-        s_al.descricao AS semestre_alumno
+        s_al.descricao AS semestre_alumno,
+        u.nome_sobrenome AS alumno,
+        n_catraca.numero_catraca
 FROM ucp.matricula_disciplina m
 JOIN ucp.periodo_letivo p      ON m.periodo_letivo_id = p.id
 JOIN ucp.matricula_curso m2    ON p.matricula_curso_id = m2.id
+JOIN ucp.usuarios u            ON m2.usuarios_id = u.id
 JOIN ucp.oferta_disciplina o   ON m.oferta_disciplina_id = o.id
 JOIN ucp.funcionario f         ON o.funcionario_id = f.id
 JOIN ucp.disciplinas d         ON o.disciplinas_id = d.id
@@ -131,6 +135,12 @@ JOIN ucp.semestre s2           ON o.semestre_id = s2.id
 LEFT JOIN ucp.semestre s_al    ON p.semestre_id = s_al.id
 LEFT JOIN ucp.sala s           ON o.sala_id = s.id
 LEFT JOIN ucp.p_local p2       ON s.p_local_id = p2.id
+LEFT JOIN (
+    SELECT usuarios_id, MAX(numero_catraca) AS numero_catraca
+    FROM ucp.numero_catraca
+    WHERE usuarios_id IS NOT NULL
+    GROUP BY usuarios_id
+) n_catraca ON n_catraca.usuarios_id = m2.usuarios_id
 WHERE m.status = 1
   AND p.status = 1
   AND p.config_filial_id IN (1, 3)
@@ -304,6 +314,8 @@ def _aplicar_ajustes_pool_v2(pool_base, pares_activos=None):
         return pool_base
 
     pool_ajustado = pool_base.copy()
+    # Conservar la oferta original previa a reasignaciones nominales para cruzar presencias individuales
+    pool_ajustado["_oferta_origen"] = pool_ajustado["oferta_disciplina_id"]
 
     # 1. Excluir matrículas de curso con estado Eliminado (status = 5)
     if "status_matricula_curso" in pool_ajustado.columns:
@@ -349,6 +361,58 @@ def _aplicar_ajustes_pool_v2(pool_base, pares_activos=None):
             n_elim_conv = n_prev - len(pool_ajustado)
             if n_elim_conv:
                 log.info("Asistencias V2: %d matrícula(s) ajustadas por CELDAS_AJUSTE_CONVALIDADOS.", n_elim_conv)
+
+            # Alinear semestre_alumno con pares_activos (consistente con generar_alumnos_v2)
+            if not pool_ajustado.empty:
+                uids_kept = pd.to_numeric(pool_ajustado["usuarios_id"], errors="coerce").astype("Int64")
+                per_kept = (
+                    pd.to_numeric(pool_ajustado["ano"], errors="coerce").astype("Int64").astype(str)
+                    + "."
+                    + pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce").astype("Int64").astype(str)
+                )
+                pool_ajustado["semestre_alumno"] = [
+                    pares_activos.get((int(u), p), s) if pd.notna(u) else s
+                    for u, p, s in zip(uids_kept, per_kept, pool_ajustado["semestre_alumno"])
+                ]
+
+            # 2b. Segundo traslado oficial de convalidados (PR #6) después del corte de población
+            if CELDAS_TRASLADO_ALUMNOS_V2 and not pool_ajustado.empty:
+                uids_post = pd.to_numeric(pool_ajustado["usuarios_id"], errors="coerce").astype("Int64")
+                es_conv_post = uids_post.isin(IDS_AJUSTE_PERIODO_CONVALIDADOS)
+                if es_conv_post.any():
+                    periodo_post = (
+                        pd.to_numeric(pool_ajustado["ano"], errors="coerce").astype("Int64").astype(str)
+                        + "."
+                        + pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce").astype("Int64").astype(str)
+                    )
+                    sem_post = pd.to_numeric(pool_ajustado["semestre_alumno"], errors="coerce")
+                    ano_post = pd.to_numeric(pool_ajustado["ano"], errors="coerce")
+                    per_post = pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce")
+                    traslados_info = []
+                    for p_orig_2, sem_2, p_dest_2 in CELDAS_TRASLADO_ALUMNOS_V2:
+                        m_celda_2 = es_conv_post & (periodo_post == p_orig_2) & (sem_post == sem_2)
+                        if m_celda_2.any():
+                            ano_dest_2, per_dest_2 = p_dest_2.split(".")
+                            ano_post = ano_post.mask(m_celda_2, int(ano_dest_2))
+                            per_post = per_post.mask(m_celda_2, int(per_dest_2))
+                            traslados_info.append(
+                                (set(uids_post[m_celda_2].dropna().astype(int).unique()), sem_2, p_dest_2)
+                            )
+                    pool_ajustado["ano"] = ano_post
+                    pool_ajustado["periodo_anual"] = per_post
+                    if traslados_info:
+                        periodos_dest_post = (
+                            pd.to_numeric(pool_ajustado["ano"], errors="coerce").astype("Int64").astype(str)
+                            + "."
+                            + pd.to_numeric(pool_ajustado["periodo_anual"], errors="coerce").astype("Int64").astype(str)
+                        )
+                        for alumnos_tr, sem_tr, p_dest_tr in traslados_info:
+                            m_unif = uids_post.isin(alumnos_tr) & periodos_dest_post.eq(p_dest_tr)
+                            pool_ajustado.loc[m_unif, "semestre_alumno"] = sem_tr
+                        log.info(
+                            "Asistencias V2: segundo traslado oficial aplicado en %d celda(s) de convalidados.",
+                            len(traslados_info),
+                        )
 
     # 3. Excluir bajas definitivas históricas RUES
     if IDS_BAJAS_DEFINITIVAS_V2 and not pool_ajustado.empty:
@@ -426,13 +490,63 @@ def _aplicar_ajustes_pool_v2(pool_base, pares_activos=None):
     return pool_ajustado
 
 
-def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base, pares_activos=None):
-    """Alinea `matriculados` de V2 con bajas y reasignaciones de sección,
+def _cargar_techos_seccion_oficial_v2(ruta_alumnos_v2=None):
+    """Carga el total oficial de alumnos por `(anho, periodo, semestre, seccion_periodo)`
+    desde `alumnos_v2.parquet` para aplicar el techo máximo de Variante B1 en asistencias V2.
+    Si el archivo no existe, retorna un diccionario vacío.
+    """
+    ruta = ruta_alumnos_v2 or os.path.join("assets", "data", "v2", "alumnos_v2.parquet")
+    if not os.path.exists(ruta):
+        return {}
+    try:
+        df_al = pd.read_parquet(
+            ruta,
+            columns=[
+                "ano_periodo_letivo",
+                "periodo_anual_periodo_letivo",
+                "semestre_alumno",
+                "seccion_periodo",
+                "usuarios_id",
+            ],
+        )
+    except Exception as exc:
+        log.warning("No se pudo leer alumnos_v2 para techos oficiales de sección (%s): %s", ruta, exc)
+        return {}
+
+    if df_al.empty:
+        return {}
+
+    df_tmp = df_al.copy()
+    df_tmp["_anho"] = pd.to_numeric(df_tmp["ano_periodo_letivo"], errors="coerce")
+    df_tmp["_per"] = pd.to_numeric(df_tmp["periodo_anual_periodo_letivo"], errors="coerce")
+    df_tmp["_sem"] = pd.to_numeric(
+        df_tmp["semestre_alumno"].astype(str).str.extract(r"(\d+)")[0],
+        errors="coerce",
+    )
+    df_tmp["_sec"] = df_tmp["seccion_periodo"].fillna("").astype(str).str.strip()
+    df_tmp = df_tmp.dropna(subset=["_anho", "_per", "_sem", "usuarios_id"])
+    df_tmp = df_tmp[df_tmp["_sec"] != ""]
+    if df_tmp.empty:
+        return {}
+
+    conteos = df_tmp.groupby(["_anho", "_per", "_sem", "_sec"])["usuarios_id"].nunique()
+    return {
+        (int(an), int(pe), int(sm), str(sc)): int(cnt)
+        for (an, pe, sm, sc), cnt in conteos.items()
+    }
+
+
+def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base, pares_activos=None, techos_seccion_oficial=None):
+    """Alinea `matriculados` de V2 con bajas, reasignaciones de sección, renombramientos
+    y techo máximo oficial de su `(anho, periodo, semestre, seccion_periodo)` (Variante B1),
     preservando el porcentaje de asistencia (`porc_presencia`) previo al ajuste
     y garantizando que el porcentaje nunca exceda el 100%.
     """
     if df_final.empty:
         return df_final
+
+    if techos_seccion_oficial is None:
+        techos_seccion_oficial = _cargar_techos_seccion_oficial_v2()
 
     # Porcentaje base previo a los ajustes V2 (limitado a [0, 1])
     porc_base = (
@@ -494,6 +608,47 @@ def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base, pares_activ
 
     df_out["anho"] = nuevos_anho
     df_out["periodo_anual"] = nuevos_per
+
+    # Aplicar renombramientos fijos de sección V2 en una sola pasada simultánea ANTES del techo oficial
+    if RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2 and "seccion" in df_out.columns:
+        s_arr = (
+            pd.to_numeric(
+                df_out["semestre_asignatura"].astype(str).str.extract(r"(\d+)")[0],
+                errors="coerce",
+            )
+            .fillna(0)
+            .astype(int)
+        )
+        sec_arr = df_out["seccion"].fillna("").astype(str).str.strip()
+        df_out["seccion"] = [
+            RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2.get((int(a), int(p), int(s), sec), sec)
+            for a, p, s, sec in zip(nuevos_anho, nuevos_per, s_arr, sec_arr)
+        ]
+
+    # Variante B1: limitar `matriculados` al techo oficial de su sección (solo recorta excesos)
+    n_recortes_techo = 0
+    if techos_seccion_oficial and "seccion" in df_out.columns and "semestre_asignatura" in df_out.columns:
+        sem_num_arr = (
+            pd.to_numeric(
+                df_out["semestre_asignatura"].astype(str).str.extract(r"(\d+)")[0],
+                errors="coerce",
+            )
+            .fillna(0)
+            .astype(int)
+            .to_numpy()
+        )
+        sec_limpia_arr = df_out["seccion"].fillna("").astype(str).str.strip().to_numpy()
+        for idx_i, (an, pe, sm, sc) in enumerate(zip(nuevos_anho, nuevos_per, sem_num_arr, sec_limpia_arr)):
+            techo = techos_seccion_oficial.get((int(an), int(pe), int(sm), str(sc)))
+            if techo and techo > 0 and nuevos_mat[idx_i] > techo:
+                nuevos_mat[idx_i] = techo
+                n_recortes_techo += 1
+        if n_recortes_techo:
+            log.info(
+                "Asistencias V2 (Variante B1): %d fila(s) limitadas al techo oficial de su sección preservando %% presentes.",
+                n_recortes_techo,
+            )
+
     df_out["_matriculados_ajustado"] = nuevos_mat
 
     cambia = df_out["_matriculados_ajustado"] != df_out["matriculados"]
@@ -509,17 +664,6 @@ def _aplicar_metricas_v2_preservando_porcentaje(df_final, pool_base, pares_activ
         (porc_base * 100.0).round(2),
         0.0,
     )
-
-    # Aplicar renombramientos fijos de sección V2 en una sola pasada simultánea
-    if RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2 and "seccion" in df_out.columns:
-        a_arr = pd.to_numeric(df_out["anho"], errors="coerce").fillna(0).astype(int)
-        p_arr = pd.to_numeric(df_out["periodo_anual"], errors="coerce").fillna(0).astype(int)
-        s_arr = pd.to_numeric(df_out["semestre_asignatura"], errors="coerce").fillna(0).astype(int)
-        sec_arr = df_out["seccion"].fillna("").astype(str).str.strip()
-        df_out["seccion"] = [
-            RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2.get((int(a), int(p), int(s), sec), sec)
-            for a, p, s, sec in zip(a_arr, p_arr, s_arr, sec_arr)
-        ]
 
     return df_out.drop(columns=["_matriculados_ajustado"])
 
@@ -832,3 +976,321 @@ def unificar_asistencias(df_syseduca, df_biometria):
 
     mask_validos = df_final["matriculados"].notna() & (df_final["matriculados"] > 1)
     return df_final[mask_validos].reset_index(drop=True)
+
+
+# ─────────────────────────────────────────────
+# DETALLE DE ASISTENCIA POR ALUMNO (V1 y V2)
+# ─────────────────────────────────────────────
+
+COLUMNAS_ALUMNO_FINALES = [
+    "fuente", "anho", "periodo_anual", "semestre_asignatura", "asignatura",
+    "seccion", "docente", "tipo_clase", "oferta_disciplina_id",
+    "usuarios_id", "numero_catraca", "alumno", "aulas",
+    "presentes", "ausentes", "porc_presencia",
+]
+
+
+def _cargar_metadatos_alumnos(df_matriculados, ruta_alumnos_v2=None):
+    """Extrae `(usuarios_id, numero_catraca, alumno)` desde `df_matriculados`
+    y completa faltantes desde `alumnos_v2.parquet` si está disponible.
+    """
+    partes = []
+    if df_matriculados is not None and not df_matriculados.empty and "usuarios_id" in df_matriculados.columns:
+        cols_m = ["usuarios_id"]
+        if "numero_catraca" in df_matriculados.columns:
+            cols_m.append("numero_catraca")
+        if "alumno" in df_matriculados.columns:
+            cols_m.append("alumno")
+        df_m = df_matriculados[cols_m].drop_duplicates("usuarios_id").copy()
+        partes.append(df_m)
+
+    ruta = ruta_alumnos_v2 or os.path.join("assets", "data", "v2", "alumnos_v2.parquet")
+    necesita_respaldo = (
+        not partes
+        or "alumno" not in partes[0].columns
+        or "numero_catraca" not in partes[0].columns
+    )
+    if necesita_respaldo and os.path.exists(ruta):
+        try:
+            df_parq = pd.read_parquet(
+                ruta,
+                columns=["usuarios_id", "numero_catraca", "nome_sobrenome"],
+            ).drop_duplicates("usuarios_id").rename(columns={"nome_sobrenome": "alumno"})
+            partes.append(df_parq)
+        except Exception as exc:
+            log.warning("No se pudieron leer metadatos nominales desde alumnos_v2 (%s): %s", ruta, exc)
+
+    if not partes:
+        return pd.DataFrame(columns=["usuarios_id", "numero_catraca", "alumno"])
+
+    for p in partes:
+        p["usuarios_id"] = pd.to_numeric(p["usuarios_id"], errors="coerce")
+    partes = [p.dropna(subset=["usuarios_id"]).copy() for p in partes]
+    for p in partes:
+        p["usuarios_id"] = p["usuarios_id"].astype(int)
+
+    base = partes[0].copy()
+    if len(partes) > 1:
+        respaldo = partes[1]
+        base = base.merge(respaldo, on="usuarios_id", how="outer", suffixes=("", "_resp"))
+        if "alumno_resp" in base.columns:
+            base["alumno"] = base.get("alumno").fillna(base["alumno_resp"]) if "alumno" in base.columns else base["alumno_resp"]
+            base.drop(columns=["alumno_resp"], inplace=True)
+        if "numero_catraca_resp" in base.columns:
+            base["numero_catraca"] = (
+                base.get("numero_catraca").fillna(base["numero_catraca_resp"])
+                if "numero_catraca" in base.columns
+                else base["numero_catraca_resp"]
+            )
+            base.drop(columns=["numero_catraca_resp"], inplace=True)
+
+    if "numero_catraca" not in base.columns:
+        base["numero_catraca"] = pd.NA
+    if "alumno" not in base.columns:
+        base["alumno"] = pd.NA
+
+    base["usuarios_id"] = pd.to_numeric(base["usuarios_id"], errors="coerce")
+    base = base.dropna(subset=["usuarios_id"]).copy()
+    base["usuarios_id"] = base["usuarios_id"].astype(int)
+    base["numero_catraca"] = pd.to_numeric(base["numero_catraca"], errors="coerce").astype("Int64")
+    base["alumno"] = (
+        base["alumno"]
+        .fillna("Sin Nombre")
+        .astype(str)
+        .str.strip()
+        .str.replace(r"\s+", " ", regex=True)
+        .str.title()
+    )
+    return base[["usuarios_id", "numero_catraca", "alumno"]].drop_duplicates("usuarios_id")
+
+
+def _agregar_asistencia_alumnos_fuente(pool_uniq, aulas_df, pres_df, aulas_origen_df, cols_clave_of, fuente):
+    """Calcula aulas, presentes, ausentes y % de presencia por alumno y oferta
+    para una fuente específica (`syseduca` o `biometria`), preservando la presencia
+    proporcional cuando un alumno fue reasignado de oferta en V2.
+    """
+    if pool_uniq.empty or aulas_df.empty:
+        return pd.DataFrame()
+
+    cols_clave_origen = ["_oferta_origen"] + [c for c in cols_clave_of if c != "oferta_disciplina_id"]
+    df_res = pool_uniq.merge(aulas_df, on="oferta_disciplina_id", how="inner")
+    if df_res.empty:
+        return pd.DataFrame()
+
+    df_res = df_res.merge(pres_df, on=cols_clave_origen + ["usuarios_id"], how="left")
+    df_res = df_res.merge(aulas_origen_df, on=cols_clave_origen, how="left")
+
+    df_res["aulas"] = pd.to_numeric(df_res["aulas"], errors="coerce").fillna(0).astype(int)
+    pres_raw = pd.to_numeric(df_res["presentes"], errors="coerce").fillna(0.0)
+    aulas_orig = pd.to_numeric(df_res["_aulas_origen"], errors="coerce").fillna(0).astype(int)
+    cambia_oferta = (df_res["_oferta_origen"] != df_res["oferta_disciplina_id"]) & (aulas_orig > 0)
+
+    pres_calc = np.where(
+        cambia_oferta,
+        np.round((pres_raw / aulas_orig.replace(0, np.nan)) * df_res["aulas"]).fillna(0.0),
+        pres_raw,
+    )
+    df_res["presentes"] = np.minimum(pd.Series(pres_calc, index=df_res.index).fillna(0).astype(int), df_res["aulas"]).clip(lower=0)
+    df_res["ausentes"] = (df_res["aulas"] - df_res["presentes"]).clip(lower=0).astype(int)
+    df_res["porc_presencia"] = np.where(
+        df_res["aulas"] > 0,
+        (df_res["presentes"] / df_res["aulas"] * 100.0).clip(0.0, 100.0).round(2),
+        0.0,
+    )
+    df_res["fuente"] = fuente
+    return df_res
+
+
+def generar_asistencia_por_alumno(
+    detalle_sys,
+    df_crudo_bio,
+    df_matriculados,
+    ids_activos=None,
+    pares_activos=None,
+    df_unificado_ref=None,
+):
+    """Genera el detalle consolidado de asistencia por alumno y oferta/tipo de clase
+    para V1 (`ids_activos=None`) o V2 (`ids_activos` definido), reutilizando la
+    extracción ya obtenida de SysEduca y Biometría.
+    """
+    if df_matriculados is None or df_matriculados.empty:
+        return pd.DataFrame(columns=COLUMNAS_ALUMNO_FINALES)
+
+    es_v2 = ids_activos is not None
+    if es_v2:
+        pool_base = _matriculados_pool(df_matriculados, ids_activos, pares_activos)
+        pool = _aplicar_ajustes_pool_v2(pool_base, pares_activos=pares_activos)
+    else:
+        pool = df_matriculados.copy()
+        pool["_oferta_origen"] = pool["oferta_disciplina_id"]
+
+    if pool.empty:
+        return pd.DataFrame(columns=COLUMNAS_ALUMNO_FINALES)
+
+    pool = pool.copy()
+    pool["usuarios_id"] = pd.to_numeric(pool["usuarios_id"], errors="coerce")
+    pool["oferta_disciplina_id"] = pd.to_numeric(pool["oferta_disciplina_id"], errors="coerce")
+    pool["_oferta_origen"] = pd.to_numeric(pool["_oferta_origen"], errors="coerce").fillna(pool["oferta_disciplina_id"])
+    pool["_ano_pool"] = pd.to_numeric(pool["ano"], errors="coerce").fillna(0).astype(int)
+    pool["_per_pool"] = pd.to_numeric(pool["periodo_anual"], errors="coerce").fillna(0).astype(int)
+    pool = pool.dropna(subset=["usuarios_id", "oferta_disciplina_id"]).copy()
+    if pool.empty:
+        return pd.DataFrame(columns=COLUMNAS_ALUMNO_FINALES)
+
+    pool["usuarios_id"] = pool["usuarios_id"].astype(int)
+    pool["oferta_disciplina_id"] = pool["oferta_disciplina_id"].astype(int)
+    pool["_oferta_origen"] = pool["_oferta_origen"].astype(int)
+
+    subset_dedup = ["oferta_disciplina_id", "_ano_pool", "_per_pool", "usuarios_id"] if es_v2 else ["oferta_disciplina_id", "usuarios_id"]
+    pool_uniq = pool[["oferta_disciplina_id", "_oferta_origen", "_ano_pool", "_per_pool", "usuarios_id"]].drop_duplicates(
+        subset=subset_dedup
+    )
+
+    partes = []
+
+    # 1. Fuente SysEduca (Teórica)
+    if detalle_sys is not None and not detalle_sys.empty:
+        det_s = detalle_sys.copy()
+        det_s["oferta_disciplina_id"] = pd.to_numeric(det_s["oferta_disciplina_id"], errors="coerce")
+        det_s["usuarios_id"] = pd.to_numeric(det_s["usuarios_id"], errors="coerce")
+        det_s = det_s.dropna(subset=["oferta_disciplina_id", "usuarios_id"]).copy()
+        if not det_s.empty:
+            det_s["oferta_disciplina_id"] = det_s["oferta_disciplina_id"].astype(int)
+            det_s["usuarios_id"] = det_s["usuarios_id"].astype(int)
+            aulas_sys = (
+                det_s.groupby("oferta_disciplina_id")["clase_id"]
+                .nunique()
+                .reset_index(name="aulas")
+            )
+            aulas_origen_sys = aulas_sys.rename(columns={"oferta_disciplina_id": "_oferta_origen", "aulas": "_aulas_origen"})
+            pres_sys = (
+                det_s[det_s["presente"] == True]
+                .groupby(["oferta_disciplina_id", "usuarios_id"])["clase_id"]
+                .nunique()
+                .reset_index(name="presentes")
+                .rename(columns={"oferta_disciplina_id": "_oferta_origen"})
+            )
+            res_sys = _agregar_asistencia_alumnos_fuente(
+                pool_uniq, aulas_sys, pres_sys, aulas_origen_sys, ["oferta_disciplina_id"], "syseduca"
+            )
+            if not res_sys.empty:
+                res_sys["tipo_clase"] = "Teórica"
+                partes.append(res_sys)
+
+    # 2. Fuente Biometría (Teórica / Práctica)
+    if df_crudo_bio is not None and not df_crudo_bio.empty:
+        det_b = df_crudo_bio.copy()
+        det_b["oferta_disciplina_id"] = pd.to_numeric(det_b["oferta"], errors="coerce")
+        det_b["usuarios_id"] = pd.to_numeric(det_b["system_id"], errors="coerce")
+        det_b = det_b.dropna(subset=["oferta_disciplina_id", "usuarios_id"]).copy()
+        if not det_b.empty:
+            det_b["oferta_disciplina_id"] = det_b["oferta_disciplina_id"].astype(int)
+            det_b["usuarios_id"] = det_b["usuarios_id"].astype(int)
+            det_b["_clave_clase"] = (
+                det_b["fecha"].astype(str) + "|" + det_b["planificacion_horario_id"].astype(str)
+            )
+            aulas_bio = (
+                det_b.groupby(["oferta_disciplina_id", "tipo_clase"])["_clave_clase"]
+                .nunique()
+                .reset_index(name="aulas")
+            )
+            aulas_origen_bio = aulas_bio.rename(
+                columns={"oferta_disciplina_id": "_oferta_origen", "aulas": "_aulas_origen"}
+            )
+            pres_bio = (
+                det_b.groupby(["oferta_disciplina_id", "tipo_clase", "usuarios_id"])["_clave_clase"]
+                .nunique()
+                .reset_index(name="presentes")
+                .rename(columns={"oferta_disciplina_id": "_oferta_origen"})
+            )
+            res_bio = _agregar_asistencia_alumnos_fuente(
+                pool_uniq,
+                aulas_bio,
+                pres_bio,
+                aulas_origen_bio,
+                ["oferta_disciplina_id", "tipo_clase"],
+                "biometria",
+            )
+            if not res_bio.empty:
+                partes.append(res_bio)
+
+    if not partes:
+        return pd.DataFrame(columns=COLUMNAS_ALUMNO_FINALES)
+
+    df_out = pd.concat(partes, ignore_index=True)
+
+    # 3. Enlazar metadatos de oferta (priorizando el dataset unificado de referencia)
+    if df_unificado_ref is not None and not df_unificado_ref.empty:
+        ref = df_unificado_ref.copy()
+        ref["oferta_disciplina_id"] = pd.to_numeric(ref["oferta_disciplina_id"], errors="coerce")
+        ref["anho"] = pd.to_numeric(ref["anho"], errors="coerce")
+        ref["periodo_anual"] = pd.to_numeric(ref["periodo_anual"], errors="coerce")
+        ref = ref.dropna(subset=["oferta_disciplina_id", "anho", "periodo_anual"]).copy()
+        ref["oferta_disciplina_id"] = ref["oferta_disciplina_id"].astype(int)
+        ref["anho"] = ref["anho"].astype(int)
+        ref["periodo_anual"] = ref["periodo_anual"].astype(int)
+
+        cols_meta = ["fuente", "oferta_disciplina_id", "tipo_clase", "anho", "periodo_anual", "semestre_asignatura", "asignatura", "seccion", "docente"]
+        if es_v2:
+            df_out = df_out.rename(columns={"_ano_pool": "anho", "_per_pool": "periodo_anual"})
+            clave_ref = ["fuente", "oferta_disciplina_id", "tipo_clase", "anho", "periodo_anual"]
+            ref_u = ref[cols_meta].drop_duplicates(subset=clave_ref)
+            df_out = df_out.merge(ref_u, on=clave_ref, how="inner")
+        else:
+            clave_ref = ["fuente", "oferta_disciplina_id", "tipo_clase"]
+            ref_u = ref[cols_meta].drop_duplicates(subset=clave_ref)
+            df_out = df_out.merge(ref_u, on=clave_ref, how="inner")
+    else:
+        info_of = _info_oferta(df_matriculados).copy()
+        info_of["oferta_disciplina_id"] = pd.to_numeric(info_of["oferta_disciplina_id"], errors="coerce")
+        info_of = info_of.dropna(subset=["oferta_disciplina_id"]).copy()
+        info_of["oferta_disciplina_id"] = info_of["oferta_disciplina_id"].astype(int)
+        info_of["asignatura"] = info_of["disciplinas_id"].map(MAPA_DISCIPLINAS).fillna(info_of["asignatura"])
+        info_of["docente"] = (
+            info_of["docente"]
+            .fillna("Sin Docente")
+            .astype(str)
+            .str.strip()
+            .str.replace(r"\s+", " ", regex=True)
+            .str.title()
+        )
+        cols_of = ["oferta_disciplina_id", "semestre_asignatura", "asignatura", "seccion", "docente"]
+        if es_v2:
+            df_out = df_out.rename(columns={"_ano_pool": "anho", "_per_pool": "periodo_anual"})
+            df_out = df_out.merge(info_of[cols_of], on="oferta_disciplina_id", how="left")
+            if RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2 and "seccion" in df_out.columns:
+                a_arr = pd.to_numeric(df_out["anho"], errors="coerce").fillna(0).astype(int)
+                p_arr = pd.to_numeric(df_out["periodo_anual"], errors="coerce").fillna(0).astype(int)
+                s_arr = (
+                    pd.to_numeric(
+                        df_out["semestre_asignatura"].astype(str).str.extract(r"(\d+)")[0],
+                        errors="coerce",
+                    )
+                    .fillna(0)
+                    .astype(int)
+                )
+                sec_arr = df_out["seccion"].fillna("").astype(str).str.strip()
+                df_out["seccion"] = [
+                    RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2.get((int(a), int(p), int(s), sec), sec)
+                    for a, p, s, sec in zip(a_arr, p_arr, s_arr, sec_arr)
+                ]
+        else:
+            cols_of_v1 = ["oferta_disciplina_id", "anho", "periodo_anual", "semestre_asignatura", "asignatura", "seccion", "docente"]
+            df_out = df_out.merge(info_of[cols_of_v1], on="oferta_disciplina_id", how="left")
+
+    if df_out.empty:
+        return pd.DataFrame(columns=COLUMNAS_ALUMNO_FINALES)
+
+    # 4. Metadatos nominales del alumno (catraca y nombre)
+    meta_alumnos = _cargar_metadatos_alumnos(df_matriculados)
+    df_out = df_out.merge(meta_alumnos, on="usuarios_id", how="left")
+    if "numero_catraca" not in df_out.columns:
+        df_out["numero_catraca"] = pd.NA
+    if "alumno" not in df_out.columns:
+        df_out["alumno"] = "Sin Nombre"
+    df_out["alumno"] = df_out["alumno"].fillna("Sin Nombre")
+
+    df_out = df_out.drop_duplicates(
+        subset=["fuente", "anho", "periodo_anual", "oferta_disciplina_id", "tipo_clase", "usuarios_id"]
+    )
+    return df_out[COLUMNAS_ALUMNO_FINALES].reset_index(drop=True)

@@ -690,6 +690,7 @@ REGLAS_SECCION_PERIODO_V2 = {
 # Clave: (anho, periodo_anual, semestre_asignatura, seccion_origen) -> seccion_destino
 # ─────────────────────────────────────────────────────────────────────────────
 RENOMBRAMIENTOS_SECCION_ASISTENCIAS_V2 = {
+    (2019, 1, 1, 'E- integral DESACTIVAR'): 'D',
     (2022, 1, 7, 'E- integral DESACTIVAR'): 'E',
     (2022, 1, 8, 'B - INTEGRAL DESACT'): 'C',
     (2025, 1, 6, 'C'): 'B',
